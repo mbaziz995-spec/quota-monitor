@@ -16,8 +16,8 @@ function extractVisibleUsage() {
     return s.slice(0, 36);
   }
 
-  const RE_5H = /(?:5\s*(?:hour|hr|h)|five[- ]hour|5\s*小时|五\s*小时|当前\s*(?:用量|限额|窗口|会话)|current\s*(?:usage|session|window|limit))/i;
-  const RE_WEEKLY = /(?:weekly|week|7\s*day|每\s*周|周\s*限|7\s*天)/i;
+  const RE_5H = /(?:5[\s-]*(?:hour|hr|h)|five[\s-]*hour|5\s*小时|五\s*小时|当前\s*(?:用量|限额|窗口|会话)|current\s*(?:usage|session|window|limit))/i;
+  const RE_WEEKLY = /(?:weekly|week|7[\s-]*day|每\s*周|周\s*限|7\s*天)/i;
   const RE_DAILY = /(?:daily|24\s*h|每\s*日|今日)/i;
 
   function findCardText(el) {
@@ -124,27 +124,51 @@ function isUsagePage() {
 }
 
 function pushNow() {
-  if (!isUsagePage()) return;
+  if (!isUsagePage()) return false;
   const payload = extractVisibleUsage();
   if (payload.buckets.length > 0) {
     chrome.runtime.sendMessage({ type: "PUSH_USAGE", payload }, () => {});
+    return true;
   }
+  return false;
 }
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { extractVisibleUsage };
 } else {
   let lastRefreshSeq = -1;
-  setTimeout(pushNow, 2500);
-  // One-shot retry in case the SPA /usage view finishes rendering after 2.5s
-  setTimeout(() => {
-    if (isUsagePage() && extractVisibleUsage().buckets.length > 0) {
-      pushNow();
+  let lastUrl = location.href;
+  let pushedForPage = false;
+  let retryTimer1 = null;
+  let retryTimer2 = null;
+
+  function scheduleInitialPush() {
+    clearTimeout(retryTimer1);
+    clearTimeout(retryTimer2);
+    pushedForPage = false;
+    if (!isUsagePage()) return;
+    retryTimer1 = setTimeout(() => {
+      if (pushNow()) pushedForPage = true;
+    }, 2500);
+    // One-shot retry ONLY if initial push did not find buckets yet (slow SPA render)
+    retryTimer2 = setTimeout(() => {
+      if (!pushedForPage && pushNow()) pushedForPage = true;
+    }, 6000);
+  }
+
+  function checkRouteChange() {
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      scheduleInitialPush();
     }
-  }, 6000);
+  }
+
+  scheduleInitialPush();
+  window.addEventListener("popstate", checkRouteChange);
   setInterval(pushNow, 60000);
-  // Check if user clicked Refresh in desktop widget (lightweight loopback ping every 3s)
+  // Check SPA navigation + desktop widget Refresh button (lightweight loopback ping every 3s on /usage)
   setInterval(() => {
+    checkRouteChange();
     if (!isUsagePage()) return;
     chrome.runtime.sendMessage({ type: "CHECK_REFRESH" }, (res) => {
       if (chrome.runtime.lastError || !res || !res.ok) return;
@@ -153,7 +177,7 @@ if (typeof module !== "undefined" && module.exports) {
         lastRefreshSeq = seq;
       } else if (seq !== lastRefreshSeq) {
         lastRefreshSeq = seq;
-        pushNow();
+        if (pushNow()) pushedForPage = true;
       }
     });
   }, 3000);
@@ -165,7 +189,12 @@ if (typeof module !== "undefined" && module.exports) {
         return true;
       }
       const payload = extractVisibleUsage();
+      if (payload.buckets.length === 0) {
+        sendResponse({ payload, resp: null });
+        return true;
+      }
       chrome.runtime.sendMessage({ type: "PUSH_USAGE", payload }, (resp) => {
+        if (resp && resp.ok) pushedForPage = true;
         sendResponse({ payload, resp });
       });
       return true;

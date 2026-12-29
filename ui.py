@@ -226,7 +226,7 @@ class FetchWorker(QThread):
             custom_snap = fetch_custom_usage(self._custom_cmd, self._custom_label, proc_holder=self._procs)
         if self._cancelled:
             return
-        gemini_status = check_gemini_cli_status() if self._check_gemini else None
+        gemini_status = check_gemini_cli_status(proc_holder=self._procs) if self._check_gemini else None
         if not self._cancelled:
             self.finished_fetch.emit(agy_snap, custom_snap, gemini_status)
 
@@ -265,6 +265,7 @@ class QuotaFloatingWidget(QWidget):
         self._snap_anim: Optional[QVariantAnimation] = None
         self._spin_settle_anim: Optional[QVariantAnimation] = None
         self._anim_card_rect: Optional[QRectF] = None
+        self._pending_rebuild = False
         self._layout_key: Optional[tuple] = None
         self._ring_rows: dict[str, RingQuotaRow] = {}
         self._rail_items: dict[str, RailItemWidget] = {}
@@ -589,14 +590,18 @@ class QuotaFloatingWidget(QWidget):
     def _compute_layout_key(self) -> tuple:
         gem_groups = filter_gemini_groups(self._snapshot)
         gem_ids = tuple(b.bucket_id for g in gem_groups for b in g.buckets)
+        agy_mode = "groups" if gem_groups else (self._snapshot.status if self._snapshot else "init")
+        agy_err_msg = "" if gem_groups else (self._snapshot.message if self._snapshot else "")
         app_ids: tuple = ()
         if self._cfg.show_gemini_app and self._app_snapshot and self._app_snapshot.groups:
             app_ids = tuple(b.bucket_id for b in _filter_app_buckets(self._app_snapshot.groups[0].buckets, self._cfg))
         cust_ids = tuple(b.bucket_id for g in (self._custom_snapshot.groups if self._custom_snapshot else []) for b in g.buckets)
+        cust_err_msg = "" if (self._custom_snapshot and self._custom_snapshot.groups) else (self._custom_snapshot.message if self._custom_snapshot else "")
         return (
             self._cfg.collapsed,
             self._cfg.show_wave_footer,
-            self._snapshot.status if self._snapshot else "init",
+            agy_mode,
+            agy_err_msg,
             gem_ids,
             self._cfg.show_gemini_app,
             app_ids,
@@ -606,6 +611,7 @@ class QuotaFloatingWidget(QWidget):
             self._cfg.agy_decimal_precision,
             self._cfg.show_gemini_panel,
             cust_ids,
+            cust_err_msg,
         )
 
     def update_data(
@@ -619,6 +625,10 @@ class QuotaFloatingWidget(QWidget):
         self._app_snapshot = app_snap
         self._custom_snapshot = custom_snap
         self._gemini_status = gemini_status
+
+        if self.is_morphing():
+            self._pending_rebuild = True
+            return
 
         # In-place animated update for BOTH expanded and collapsed rail modes -> ZERO flicker on refresh!
         new_key = self._compute_layout_key()
@@ -787,6 +797,10 @@ class QuotaFloatingWidget(QWidget):
                 self._outer.activate()
                 self.update()
 
+                if self._pending_rebuild:
+                    self._pending_rebuild = False
+                    self.update_data(self._snapshot, self._app_snapshot, self._custom_snapshot, self._gemini_status)
+
                 in_fx = QGraphicsOpacityEffect(self._content_host)
                 in_fx.setOpacity(0.0)
                 self._content_host.setGraphicsEffect(in_fx)
@@ -859,6 +873,13 @@ class QuotaFloatingWidget(QWidget):
                 item = RailItemWidget(self._rail_tooltip, lbl, detail, bucket=b, icon_kind="gemini", status=st, start_fraction=start)
                 self._last_fracs[b.bucket_id] = b.remaining_fraction
                 self._rail_items[b.bucket_id] = item
+                self._row_updaters.append(
+                    lambda now, it=item: it.update_tip_detail(
+                        f"{format_percent_text(it._bucket.percent, self._cfg.agy_decimal_precision)}% · {compact_subtitle(it._bucket, now)}"
+                    )
+                    if it._bucket is not None
+                    else None
+                )
                 self._content_lay.addWidget(item, 0, Qt.AlignmentFlag.AlignCenter)
         else:
             item = RailItemWidget(
@@ -1041,7 +1062,7 @@ class QuotaFloatingWidget(QWidget):
             if self._custom_snapshot.groups:
                 for g in self._custom_snapshot.groups:
                     for b in g.buckets:
-                        start = self._last_fracs.get(b.bucket_id, 0.0)
+                        start = self._last_fracs.get(b.bucket_id)
                         row = RingQuotaRow(b, "custom", "ok", f"{g.name} · {short_window_label(b)}", is_app=False, show_reset=True, start_fraction=start)
                         self._last_fracs[b.bucket_id] = b.remaining_fraction
                         self._ring_rows[b.bucket_id] = row
@@ -1081,6 +1102,10 @@ class QuotaFloatingWidget(QWidget):
             self._outer.activate()
             self.resize(target_w, self._outer.sizeHint().height())
             self.adjustSize()
+            if self.isVisible():
+                cx, cy = clamp_and_snap_pos(self.x(), self.y(), self.width(), self.height(), snap=False)
+                if cx != self.x() or cy != self.y():
+                    self.move(cx, cy)
         self._sync_wave_timer()
         self.update()
 
@@ -1251,15 +1276,23 @@ class QuotaMonitorController(QObject):
         self._bridge.request_refresh()
         self.widget.set_refreshing(True)
         need_gemini = self.cfg.show_gemini_panel and not self._gemini_checked
-        self._worker = FetchWorker(
+        worker = FetchWorker(
             self.cfg.agy_path,
             self.cfg.custom_command,
             self.cfg.custom_label,
             need_gemini,
             self,
         )
-        self._worker.finished_fetch.connect(self._on_fetch_done)
-        self._worker.start()
+
+        def _cleanup_worker(w: FetchWorker = worker) -> None:
+            if self._worker is w:
+                self._worker = None
+            w.deleteLater()
+
+        worker.finished_fetch.connect(self._on_fetch_done)
+        worker.finished.connect(_cleanup_worker)
+        self._worker = worker
+        worker.start()
 
     def _on_fetch_done(
         self,
@@ -1290,10 +1323,20 @@ class QuotaMonitorController(QObject):
         for g in snap.groups:
             if not g.is_gemini and g.source != "gemini_app":
                 continue
-            for b in g.buckets:
+            if g.source == "gemini_app":
+                if not self.cfg.show_gemini_app:
+                    continue
+                buckets = _filter_app_buckets(g.buckets, self.cfg)
+            else:
+                buckets = g.buckets
+            for b in buckets:
+                prefix = f"{b.bucket_id}:"
+                if b.percent >= threshold + 2.0:
+                    self._notified_keys = {k for k in self._notified_keys if not k.startswith(prefix)}
+                    continue
                 if b.percent < threshold:
-                    rt_key = b.reset_time.isoformat() if b.reset_time else "none"
-                    key = f"{b.bucket_id}:{rt_key}"
+                    rt_key = b.reset_time.isoformat() if b.reset_time else (b.reset_text or "none")
+                    key = f"{prefix}{rt_key}"
                     if key not in self._notified_keys:
                         self._notified_keys.add(key)
                         use_dec = self.cfg.agy_decimal_precision and g.source != "gemini_app"
@@ -1314,7 +1357,14 @@ class QuotaMonitorController(QObject):
         )
         pct = pick_primary_percent(self._snapshot, self._app_snapshot, self.cfg.tray_metric, self.cfg)
         st = self._snapshot.status if self._snapshot else "ok"
-        self.tray.setIcon(make_tray_icon(pct, st))
+        gem_has_buckets = any(g.buckets for g in filter_gemini_groups(self._snapshot))
+        app_visible = (
+            self.cfg.show_gemini_app
+            and bool(self._app_snapshot and self._app_snapshot.groups)
+            and bool(_filter_app_buckets(self._app_snapshot.groups[0].buckets, self.cfg))
+        )
+        showing_app = app_visible and (self.cfg.tray_metric == "gapp_min" or not gem_has_buckets)
+        self.tray.setIcon(make_tray_icon(pct, st, is_app=showing_app))
         self.tray.setToolTip(build_tooltip(self._snapshot, self._app_snapshot, self._custom_snapshot, self.cfg))
 
         if self._snapshot and self._snapshot.fetched_at:
@@ -1359,6 +1409,7 @@ class QuotaMonitorController(QObject):
         old_mode = self.cfg.display_mode
         old_agy = self.cfg.agy_path
         old_cmd = self.cfg.custom_command
+        old_label = self.cfg.custom_label
         dlg = SettingsDialog(self.cfg, self.widget if self.widget.isVisible() else None)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._top_action.setChecked(self.cfg.always_on_top)
@@ -1369,6 +1420,13 @@ class QuotaMonitorController(QObject):
                 self.apply_display_mode(self.cfg.display_mode)
             if self.cfg.refresh_interval_sec != old_interval:
                 self._restart_timer()
-            if self.cfg.agy_path != old_agy or self.cfg.custom_command != old_cmd:
-                self._gemini_checked = False
+            need_refresh = (
+                self.cfg.agy_path != old_agy
+                or self.cfg.custom_command != old_cmd
+                or (bool(self.cfg.custom_command) and self.cfg.custom_label != old_label)
+                or (self.cfg.show_gemini_panel and not self._gemini_checked)
+            )
+            if need_refresh:
+                if self.cfg.agy_path != old_agy:
+                    self._gemini_checked = False
                 self.refresh_now()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import shutil
@@ -234,6 +235,8 @@ def parse_usage_payload(payload: Any, source: str = "antigravity") -> tuple[list
                         frac = float(frac_raw)
                     except (TypeError, ValueError):
                         continue
+                    if not math.isfinite(frac):
+                        continue
                     frac = max(0.0, min(1.0, frac))
                     rt_raw = b.get("resetTime") or b.get("reset_time")
                     buckets.append(
@@ -459,7 +462,9 @@ def fetch_custom_usage(
     return ProviderSnapshot(status="error", message="自定义命令未返回配额分组。", fetched_at=now)
 
 
-def check_gemini_cli_status() -> GeminiCliStatus:
+def check_gemini_cli_status(
+    proc_holder: Optional[list[subprocess.Popen]] = None,
+) -> GeminiCliStatus:
     found = shutil.which("gemini.cmd") if os.name == "nt" else shutil.which("gemini")
     if not found:
         found = shutil.which("gemini")
@@ -467,9 +472,11 @@ def check_gemini_cli_status() -> GeminiCliStatus:
         return GeminiCliStatus(installed=False)
     version = ""
     try:
-        proc = _run_silent([found, "--version"], timeout=8)
+        proc = _run_silent([found, "--version"], timeout=8, proc_holder=proc_holder)
         if proc.returncode == 0:
-            version = (proc.stdout or "").strip().splitlines()[0][:32]
+            lines = (proc.stdout or "").strip().splitlines()
+            if lines:
+                version = lines[0][:32]
     except Exception:
         version = ""
     return GeminiCliStatus(installed=True, path=found, version=version)

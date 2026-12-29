@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import socket
@@ -57,7 +58,7 @@ def _parse_fraction(val) -> Optional[float]:
         num = float(val)
     except (TypeError, ValueError):
         return None
-    if num > 1.0:
+    if not math.isfinite(num) or num > 1.0:
         return None
     return max(0.0, min(1.0, num))
 
@@ -68,6 +69,8 @@ def _parse_percent(val) -> Optional[float]:
     try:
         num = float(val)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
         return None
     return max(0.0, min(100.0, num)) / 100.0
 
@@ -210,16 +213,36 @@ class GeminiAppBridgeServer:
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 5.0
+
             def log_message(self, format: str, *args) -> None:  # noqa: A002
                 pass
 
-            def _send_json(self, code: int, obj: dict) -> None:
+            def _drain_unread_body(self, max_drain: int = 256 * 1024) -> None:
+                """Drain unread request bytes before early error replies to prevent Windows TCP RST (10053)."""
+                try:
+                    raw_len = self.headers.get("Content-Length")
+                    if not raw_len:
+                        return
+                    remaining = min(max(0, int(raw_len)), max_drain)
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 16384))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except Exception:
+                    pass
+
+            def _send_json(self, code: int, obj: dict, close_conn: bool = False) -> None:
                 data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
+                if close_conn:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(data)
+                self.wfile.flush()
 
             def do_GET(self) -> None:  # noqa: N802
                 route = urlparse(self.path).path
@@ -235,35 +258,39 @@ class GeminiAppBridgeServer:
             def do_POST(self) -> None:  # noqa: N802
                 route = urlparse(self.path).path
                 if route != "/gemini-app-usage":
-                    self._send_json(404, {"ok": False})
+                    self._drain_unread_body()
+                    self._send_json(404, {"ok": False}, close_conn=True)
                     return
                 if not _is_origin_allowed(self.headers.get("Origin")):
-                    self._send_json(403, {"ok": False, "error": "origin not allowed"})
+                    self._drain_unread_body()
+                    self._send_json(403, {"ok": False, "error": "origin not allowed"}, close_conn=True)
                     return
                 ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if ctype != "application/json":
-                    self._send_json(415, {"ok": False, "error": "content-type must be application/json"})
+                    self._drain_unread_body()
+                    self._send_json(415, {"ok": False, "error": "content-type must be application/json"}, close_conn=True)
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
-                    self._send_json(400, {"ok": False, "error": "bad length"})
+                    self._send_json(400, {"ok": False, "error": "bad length"}, close_conn=True)
                     return
                 if length <= 0:
-                    self._send_json(400, {"ok": False, "error": "empty body"})
+                    self._send_json(400, {"ok": False, "error": "empty body"}, close_conn=True)
                     return
                 if length > MAX_BODY_BYTES:
-                    self._send_json(413, {"ok": False, "error": "payload too large"})
+                    self._drain_unread_body()
+                    self._send_json(413, {"ok": False, "error": "payload too large"}, close_conn=True)
                     return
                 try:
                     body = self.rfile.read(length)
                     raw = json.loads(body.decode("utf-8"))
                 except Exception:
-                    self._send_json(400, {"ok": False, "error": "invalid json"})
+                    self._send_json(400, {"ok": False, "error": "invalid json"}, close_conn=True)
                     return
                 snap = parse_gemini_app_payload(raw)
                 if snap is None:
-                    self._send_json(400, {"ok": False, "error": "no recognized quota buckets"})
+                    self._send_json(400, {"ok": False, "error": "no recognized quota buckets"}, close_conn=True)
                     return
                 to_save = dict(raw)
                 to_save["updated_at"] = snap.fetched_at.isoformat() if snap.fetched_at else datetime.now(timezone.utc).isoformat()

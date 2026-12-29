@@ -38,8 +38,6 @@ from providers import ProviderSnapshot, QuotaBucket, format_countdown
 
 UI_FAMILIES = ["Google Sans", "Source Han Sans SC", "思源黑体", "Noto Sans SC", "Segoe UI Variable Text", "Microsoft YaHei UI"]
 NUM_FAMILIES = ["Google Sans", "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "Microsoft YaHei UI"]
-UI_FONT = "Noto Sans SC"
-NUM_FONT = "Google Sans"
 CSS_FONT_STACK = '"Google Sans", "Source Han Sans SC", "Noto Sans SC", "Segoe UI Variable Text", "Microsoft YaHei UI"'
 
 
@@ -356,7 +354,7 @@ def _is_light_taskbar() -> bool:
     return val_bool
 
 
-def make_tray_icon(percent: Optional[float], status: str = "ok") -> QIcon:
+def make_tray_icon(percent: Optional[float], status: str = "ok", is_app: bool = False) -> QIcon:
     """Transparent-background quota ring + centered numeral (auto-contrasts light/dark taskbar)."""
     size = 64
     pm = QPixmap(size, size)
@@ -376,7 +374,7 @@ def make_tray_icon(percent: Optional[float], status: str = "ok") -> QIcon:
 
     fg_default = COL_TEXT_PRIMARY if light_bar else QColor("#F8FAFC")
     if percent is not None:
-        arc_pen = QPen(quota_accent(percent, status), 7.0)
+        arc_pen = QPen(quota_accent(percent, status, is_app=is_app), 7.0)
         arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(arc_pen)
         span = int(-round((max(0.0, min(100.0, percent)) / 100.0) * 360 * 16))
@@ -540,6 +538,9 @@ class ObsidianTooltip(QWidget):
         _animate_float(self, "_alpha_t", 0.0, 1.0, 160, QEasingCurve.Type.OutCubic, _slide)
 
     def hide_smooth(self) -> None:
+        anim = getattr(self, "__alpha_t_anim", None)
+        if anim is not None:
+            anim.stop()
         if not self.isVisible():
             return
         self.hide()
@@ -853,8 +854,6 @@ class CrispTextLabel(QWidget):
         text: str,
         pixel_size: int = 12,
         color: str = "#848D9A",
-        bold: bool = False,
-        font_family: str = UI_FONT,
         height: int = 22,
         left_pad: int = 8,
         parent: Optional[QWidget] = None,
@@ -863,8 +862,6 @@ class CrispTextLabel(QWidget):
         self._text = text
         self._pixel_size = int(pixel_size)
         self._color = QColor(color)
-        self._bold = bold
-        self._font_family = font_family
         self._left_pad = int(left_pad)
         self.setFixedHeight(height)
 
@@ -900,6 +897,7 @@ class SectionActionHeader(QWidget):
         self._action_text = action_text
         self._accent = accent
         self._hover_t = 0.0
+        self._hovered = False
         self._action_rect = QRectF()
         self.setFixedHeight(24)
         self.setMouseTracking(True)
@@ -916,14 +914,15 @@ class SectionActionHeader(QWidget):
         ar = self._compute_action_rect()
         over = ar.contains(event.position())
         self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor)
-        target = 1.0 if over else 0.0
-        if (target > 0.5 and self._hover_t < 0.99) or (target < 0.5 and self._hover_t > 0.01):
-            _animate_float(self, "_hover_t", self._hover_t, target, 130)
+        if over != self._hovered:
+            self._hovered = over
+            _animate_float(self, "_hover_t", self._hover_t, 1.0 if over else 0.0, 130 if over else 170)
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        if self._hover_t > 0.01:
+        if self._hovered or self._hover_t > 0.01:
+            self._hovered = False
             _animate_float(self, "_hover_t", self._hover_t, 0.0, 170)
         super().leaveEvent(event)
 
@@ -1006,6 +1005,9 @@ class RailItemWidget(QWidget):
             _animate_float(self, "_display_frac", old_frac, bucket.remaining_fraction, 460, QEasingCurve.Type.OutCubic)
         else:
             self._display_frac = bucket.remaining_fraction
+
+    def update_tip_detail(self, tip_detail: str) -> None:
+        self._tip_detail = tip_detail
 
     def enterEvent(self, event) -> None:  # noqa: N802
         _animate_float(self, "_hover_t", self._hover_t, 1.0, 140)
@@ -1572,6 +1574,29 @@ class GlassComboPopup(_GlassPopupBase):
                 return
         super().mouseReleaseEvent(event)
 
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        count = len(self._item_rects)
+        key = event.key()
+        if count > 0 and key == Qt.Key.Key_Down:
+            self._hover_idx = (self._hover_idx + 1) % count
+            self.update()
+            event.accept()
+            return
+        if count > 0 and key == Qt.Key.Key_Up:
+            self._hover_idx = (self._hover_idx - 1) % count if self._hover_idx >= 0 else count - 1
+            self.update()
+            event.accept()
+            return
+        if count > 0 and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            idx = self._hover_idx if 0 <= self._hover_idx < count else self._owner.currentIndex()
+            if 0 <= idx < count:
+                self._owner.setCurrentIndex(idx)
+                self._owner.activated.emit(idx)
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         self._paint_glass_shell(p)
@@ -1606,11 +1631,21 @@ class GlassComboBox(QComboBox):
         self._hover_t = 0.0
         self._open_t = 0.0
         self._popup_open = False
+        self._closed_at = 0.0
         self._opacity_getter = opacity_getter
         self._glass_popup: Optional[GlassComboPopup] = None
         self.setFixedHeight(30)
         self.setFont(make_ui_font(12))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and (time.monotonic() - self._closed_at) < 0.25:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
 
     def showPopup(self) -> None:  # noqa: N802
         if self._popup_open:
@@ -1633,6 +1668,7 @@ class GlassComboBox(QComboBox):
     def _on_popup_closed(self) -> None:
         self._glass_popup = None
         self._popup_open = False
+        self._closed_at = time.monotonic()
         _animate_float(self, "_open_t", self._open_t, 0.0, 160, QEasingCurve.Type.OutCubic)
 
     def enterEvent(self, event) -> None:  # noqa: N802

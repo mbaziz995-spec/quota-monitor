@@ -24,7 +24,6 @@ class AppConfig:
     opacity: float = 0.96
     show_wave_footer: bool = True
     collapsed: bool = False
-    third_party_expanded: bool = True
     tray_metric: str = "gemini_min"
     notify_threshold: int = 20  # 0 disables notifications
     show_gemini_app: bool = True
@@ -68,7 +67,6 @@ class AppConfig:
         self.always_on_top = bool(self.always_on_top)
         self.show_wave_footer = bool(self.show_wave_footer)
         self.collapsed = bool(self.collapsed)
-        self.third_party_expanded = bool(self.third_party_expanded)
         self.show_gemini_app = bool(self.show_gemini_app)
         self.show_gapp_5h = bool(self.show_gapp_5h)
         self.show_gapp_weekly = bool(self.show_gapp_weekly)
@@ -113,7 +111,19 @@ def startup_shortcut_path() -> Path:
 def is_autostart_enabled() -> bool:
     if os.name != "nt":
         return False
-    return startup_shortcut_path().exists()
+    target = startup_shortcut_path()
+    if not target.exists():
+        return False
+    try:
+        raw = target.read_bytes()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            content = raw.decode("utf-16", errors="ignore")
+        else:
+            content = raw.decode("utf-8", errors="ignore")
+        expected = str((APP_DIR / "launch_hidden.vbs").resolve()).lower()
+        return expected in content.lower()
+    except OSError:
+        return False
 
 
 def set_autostart(enabled: bool) -> None:
@@ -121,14 +131,15 @@ def set_autostart(enabled: bool) -> None:
         return
     target = startup_shortcut_path()
     if enabled:
-        launcher = APP_DIR / "launch_hidden.vbs"
+        launcher = (APP_DIR / "launch_hidden.vbs").resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         escaped = str(launcher).replace('"', '""')
         vbs = (
-            'Set ws = CreateObject("WScript.Shell")\n'
-            f'ws.Run """{escaped}""", 0, False\n'
+            'Set ws = CreateObject("WScript.Shell")\r\n'
+            f'ws.Run """{escaped}""", 0, False\r\n'
         )
-        target.write_text(vbs, encoding="utf-8")
+        # UTF-16 LE with BOM ensures wscript.exe handles Chinese / non-ASCII paths cleanly
+        target.write_text(vbs, encoding="utf-16")
     else:
         if target.exists():
             target.unlink()

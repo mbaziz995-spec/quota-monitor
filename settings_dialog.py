@@ -75,7 +75,7 @@ def _row_label(text: str) -> QLabel:
 def _switch_row(title: str, subtitle: str, checked: bool) -> tuple[QWidget, ToggleSwitch]:
     w = QWidget()
     lay = QHBoxLayout(w)
-    lay.setContentsMargins(12, 5, 12, 5)
+    lay.setContentsMargins(12, 4, 12, 4)
     lay.setSpacing(10)
 
     txt = QVBoxLayout()
@@ -98,7 +98,7 @@ def _switch_row(title: str, subtitle: str, checked: bool) -> tuple[QWidget, Togg
 def _control_row(title: str, control: QWidget) -> QWidget:
     w = QWidget()
     lay = QHBoxLayout(w)
-    lay.setContentsMargins(12, 4, 12, 4)
+    lay.setContentsMargins(12, 3, 12, 3)
     lay.setSpacing(10)
     lay.addWidget(_row_label(title))
     lay.addStretch(1)
@@ -223,24 +223,12 @@ class SettingsDialog(QDialog):
                 background-color: rgba(255, 255, 255, 0.68);
                 border-color: rgba(242, 110, 61, 0.65);
             }}
-            QComboBox QAbstractItemView {{
-                background-color: rgba(248, 250, 252, 0.96);
-                color: #1A1D21;
-                border: 1px solid rgba(15, 23, 42, 0.12);
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 12px;
-                font-weight: 400;
-                selection-background-color: rgba(242, 110, 61, 0.15);
-                selection-color: #1A1D21;
-                outline: 0;
-            }}
             """
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(SHADOW_PAD + 14, SHADOW_PAD + 10, SHADOW_PAD + 14, SHADOW_PAD + 12)
-        root.setSpacing(5)
+        root.setContentsMargins(SHADOW_PAD + 14, SHADOW_PAD + 8, SHADOW_PAD + 14, SHADOW_PAD + 10)
+        root.setSpacing(4)
 
         # Header
         hdr = QHBoxLayout()
@@ -262,9 +250,9 @@ class SettingsDialog(QDialog):
         hdr.addWidget(close_btn)
         root.addLayout(hdr)
 
-        # Card 1: 窗口与刷新 (all controls aligned to 232px column)
-        root.addSpacing(2)
-        root.addWidget(CrispTextLabel("窗口与刷新", pixel_size=12, color="#7D8796", height=20, left_pad=8))
+        # Card 1: 窗口与刷新 (all controls aligned to 212px column)
+        root.addSpacing(1)
+        root.addWidget(CrispTextLabel("窗口与刷新", pixel_size=12, color="#7D8796", height=18, left_pad=8))
         card1 = _card_frame()
         self._inner_cards.append(card1)
         c1 = QVBoxLayout(card1)
@@ -322,13 +310,22 @@ class SettingsDialog(QDialog):
         for val, text in ((0, "关闭提醒"), (10, "低于 10% 提醒"), (20, "低于 20% 提醒"), (30, "低于 30% 提醒")):
             self.notify_combo.addItem(text, val)
         idx = self.notify_combo.findData(cfg.notify_threshold)
-        self.notify_combo.setCurrentIndex(idx if idx >= 0 else 2)
-        c1.addWidget(_control_row("低额度提醒", self.notify_combo))
+        self._notify_dirty = False
+        if idx >= 0:
+            self.notify_combo.setCurrentIndex(idx)
+        else:
+            self.notify_combo.addItem(f"低于 {cfg.notify_threshold}% 提醒", cfg.notify_threshold)
+            self.notify_combo.setCurrentIndex(self.notify_combo.count() - 1)
+        self.notify_combo.activated.connect(lambda _i: setattr(self, "_notify_dirty", True))
+        self._notify_row = _control_row("低额度提醒", self.notify_combo)
+        c1.addWidget(self._notify_row)
+        self.mode_seg.changed.connect(self._sync_notify_mode_state)
+        self._sync_notify_mode_state(cfg.display_mode)
         root.addWidget(card1)
 
         # Card 2: 额度与竖条显示 (cleanly groups AGY precision, Gemini App chips, and collapsed rail rings)
-        root.addSpacing(5)
-        root.addWidget(CrispTextLabel("额度与竖条显示", pixel_size=12, color="#7D8796", height=20, left_pad=8))
+        root.addSpacing(3)
+        root.addWidget(CrispTextLabel("额度与竖条显示", pixel_size=12, color="#7D8796", height=18, left_pad=8))
         card2 = _card_frame()
         self._inner_cards.append(card2)
         c2 = QVBoxLayout(card2)
@@ -371,12 +368,14 @@ class SettingsDialog(QDialog):
         c2.addWidget(self._gapp_chips_row)
 
         self.gapp_sw.toggled.connect(self._sync_gapp_sub_state)
+        self.gapp_5h_sw.toggled.connect(self._on_gapp_chip_toggled)
+        self.gapp_wk_sw.toggled.connect(self._on_gapp_chip_toggled)
         self._sync_gapp_sub_state(cfg.show_gemini_app)
         root.addWidget(card2)
 
         # Card 3: 系统与高级 (clean single card including integrated collapsible advanced drawer)
-        root.addSpacing(5)
-        root.addWidget(CrispTextLabel("系统与高级", pixel_size=12, color="#7D8796", height=20, left_pad=8))
+        root.addSpacing(3)
+        root.addWidget(CrispTextLabel("系统与高级", pixel_size=12, color="#7D8796", height=18, left_pad=8))
         card3 = _card_frame()
         self._inner_cards.append(card3)
         c3 = QVBoxLayout(card3)
@@ -398,17 +397,17 @@ class SettingsDialog(QDialog):
 
         self._adv_body = QWidget()
         ca = QVBoxLayout(self._adv_body)
-        ca.setContentsMargins(14, 2, 14, 10)
-        ca.setSpacing(6)
+        ca.setContentsMargins(14, 2, 14, 8)
+        ca.setSpacing(5)
 
         agy_row = QHBoxLayout()
         agy_row.setSpacing(8)
         al = _row_label("agy 路径")
         al.setFixedWidth(68)
         self.agy_edit = QLineEdit(cfg.agy_path)
-        self.agy_edit.setFixedHeight(30)
+        self.agy_edit.setFixedHeight(28)
         self.agy_edit.setPlaceholderText("留空自动检测 agy.exe")
-        br = GlassButton("浏览", variant="neutral", height=30, min_width=64, radius=9.0)
+        br = GlassButton("浏览", variant="neutral", height=28, min_width=64, radius=9.0)
         br.clicked.connect(self._browse_agy)
         agy_row.addWidget(al)
         agy_row.addWidget(self.agy_edit, 1)
@@ -420,7 +419,7 @@ class SettingsDialog(QDialog):
         cll = _row_label("自定义名")
         cll.setFixedWidth(68)
         self.custom_label_edit = QLineEdit(cfg.custom_label)
-        self.custom_label_edit.setFixedHeight(30)
+        self.custom_label_edit.setFixedHeight(28)
         self.custom_label_edit.setPlaceholderText("例如：API 脚本")
         cl_row.addWidget(cll)
         cl_row.addWidget(self.custom_label_edit, 1)
@@ -431,7 +430,7 @@ class SettingsDialog(QDialog):
         ccl = _row_label("查询命令")
         ccl.setFixedWidth(68)
         self.custom_cmd_edit = QLineEdit(cfg.custom_command)
-        self.custom_cmd_edit.setFixedHeight(30)
+        self.custom_cmd_edit.setFixedHeight(28)
         self.custom_cmd_edit.setPlaceholderText("可选：输出兼容 JSON 的命令")
         cc_row.addWidget(ccl)
         cc_row.addWidget(self.custom_cmd_edit, 1)
@@ -471,6 +470,9 @@ class SettingsDialog(QDialog):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         disable_dwm_frame_and_corners(self)
+        cx, cy = clamp_and_snap_pos(self.x(), self.y(), self.width(), self.height(), snap=False)
+        if cx != self.x() or cy != self.y():
+            self.move(cx, cy)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -538,7 +540,20 @@ class SettingsDialog(QDialog):
         self._apply_card_opacity()
         self.update()
 
+    def _sync_notify_mode_state(self, mode: object) -> None:
+        has_tray = str(mode) != "floating"
+        self.notify_combo.setEnabled(has_tray)
+        self._notify_row.setToolTip("" if has_tray else "低额度系统通知仅在启用任务栏托盘时生效")
+        self.notify_combo.update()
+
+    def _on_gapp_chip_toggled(self, _checked: bool) -> None:
+        if self.gapp_sw.isChecked() and not self.gapp_5h_sw.isChecked() and not self.gapp_wk_sw.isChecked():
+            self.gapp_sw.setChecked(False)
+
     def _sync_gapp_sub_state(self, enabled: bool) -> None:
+        if enabled and not self.gapp_5h_sw.isChecked() and not self.gapp_wk_sw.isChecked():
+            self.gapp_5h_sw.setChecked(True)
+            self.gapp_wk_sw.setChecked(True)
         for w in (self.gapp_5h_sw, self.gapp_wk_sw, self.gapp_rt_sw, self._gapp_chips_row):
             w.setEnabled(enabled)
             w.update()
@@ -561,6 +576,8 @@ class SettingsDialog(QDialog):
         start_dlg_h = self.height()
         base_dlg_h = start_dlg_h - start_body_h
         target_dlg_h = base_dlg_h + target_body_h
+        start_x, start_y = self.x(), self.y()
+        target_x, target_y = clamp_and_snap_pos(start_x, start_y, self.width(), target_dlg_h, snap=False)
 
         anim = QVariantAnimation(self)
         anim.setDuration(220)
@@ -573,6 +590,8 @@ class SettingsDialog(QDialog):
             bh = int(round(start_body_h + (target_body_h - start_body_h) * t))
             self._adv_body.setMaximumHeight(bh)
             self.setFixedHeight(int(round(start_dlg_h + (target_dlg_h - start_dlg_h) * t)))
+            if target_y != start_y:
+                self.move(target_x, int(round(start_y + (target_y - start_y) * t)))
 
         def _done() -> None:
             self._adv_body.setMaximumHeight(16777215 if self._advanced_open else 0)
@@ -581,6 +600,9 @@ class SettingsDialog(QDialog):
             self.setMaximumHeight(16777215)
             self.layout().activate()
             self.resize(self.width(), target_dlg_h)
+            cx, cy = clamp_and_snap_pos(self.x(), self.y(), self.width(), self.height(), snap=False)
+            if cx != self.x() or cy != self.y():
+                self.move(cx, cy)
             self._apply_card_opacity()
             self.update()
 
@@ -605,7 +627,8 @@ class SettingsDialog(QDialog):
         self._cfg.rail_gapp_metric = str(self.rail_gapp_seg.currentData())
         self._cfg.opacity = self.opacity_slider.value() / 100.0
         self._cfg.show_wave_footer = self.wave_sw.isChecked()
-        self._cfg.notify_threshold = int(self.notify_combo.currentData())
+        if self._notify_dirty or self._cfg.notify_threshold in (0, 10, 20, 30):
+            self._cfg.notify_threshold = int(self.notify_combo.currentData())
         self._cfg.show_gemini_app = self.gapp_sw.isChecked()
         self._cfg.show_gapp_5h = self.gapp_5h_sw.isChecked()
         self._cfg.show_gapp_weekly = self.gapp_wk_sw.isChecked()

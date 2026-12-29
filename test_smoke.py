@@ -9,13 +9,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import QApplication, QLabel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bridge import (
     GeminiAppBridgeServer,
+    _parse_fraction,
+    _parse_percent,
     clean_reset_text,
     load_cached_gemini_app,
     parse_gemini_app_payload,
@@ -27,7 +29,6 @@ from ui import QuotaFloatingWidget, build_tooltip, pick_primary_percent
 from widgets import (
     GlassChipToggle,
     GlassContextMenu,
-    SegmentedControl,
     ToggleSwitch,
     compact_subtitle,
     make_tray_icon,
@@ -113,9 +114,18 @@ def test_providers_and_bridge() -> None:
     assert clean_reset_text("重置时间：23:54 5.5% 已用") == "23:54 重置"
     assert clean_reset_text("重置时间：1月4日19:54 已使用 100%") == "1月4日19:54 重置"
 
-    # 3) percent=1 MUST be 1.0%, NOT 100.0%
+    # 3) percent=1 MUST be 1.0%, NOT 100.0%; NaN / Inf MUST be rejected
     p1 = parse_gemini_app_payload({"buckets": [{"window": "5h", "percent": 1}]})
     assert p1 is not None and abs(p1.groups[0].buckets[0].percent - 1.0) < 1e-6
+    assert _parse_fraction(float("nan")) is None
+    assert _parse_fraction(float("inf")) is None
+    assert _parse_fraction(float("-inf")) is None
+    assert _parse_percent(float("nan")) is None
+    assert _parse_percent(float("inf")) is None
+    g_nan, _ = parse_usage_payload(
+        {"groups": [{"displayName": "Gemini", "buckets": [{"bucketId": "g-5h", "window": "5h", "remainingFraction": float("nan")}]}]}
+    )
+    assert g_nan == []
 
     # 4) reset_text stored on dedicated field (not overloaded display_name)
     pa = parse_gemini_app_payload({"buckets": [{"window": "5h", "label": "5小时", "remaining_fraction": 0.77, "reset_text": "23:54 重置"}]})
@@ -138,18 +148,35 @@ def test_providers_and_bridge() -> None:
             with urllib.request.urlopen("http://127.0.0.1:18791/health?t=1", timeout=2) as r:
                 assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
 
-            # Cross-origin POST rejected with 403
-            evil_req = urllib.request.Request(
-                "http://127.0.0.1:18791/gemini-app-usage",
-                data=json.dumps({"buckets": [{"window": "5h", "remaining_fraction": 0.01}]}).encode(),
-                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
-                method="POST",
-            )
-            try:
-                urllib.request.urlopen(evil_req, timeout=2)
-                raise AssertionError("Expected 403 for cross-origin request")
-            except urllib.error.HTTPError as e:
-                assert e.code == 403
+            # Cross-origin POST with 4KB body rejected cleanly with 403 (zero Windows TCP RST 10053)
+            big_evil = json.dumps({"buckets": [{"window": "5h", "remaining_fraction": 0.01, "pad": "x" * 4000}]}).encode()
+            for _ in range(10):
+                evil_req = urllib.request.Request(
+                    "http://127.0.0.1:18791/gemini-app-usage",
+                    data=big_evil,
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(evil_req, timeout=2)
+                    raise AssertionError("Expected 403 for cross-origin request")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 403
+
+            # Oversized body (>16KB) rejected cleanly with 413 (zero Windows TCP RST 10053)
+            huge_body = b"{" + b" " * 24000 + b"}"
+            for _ in range(5):
+                huge_req = urllib.request.Request(
+                    "http://127.0.0.1:18791/gemini-app-usage",
+                    data=huge_body,
+                    headers={"Content-Type": "application/json", "Origin": "chrome-extension://abcdef"},
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(huge_req, timeout=2)
+                    raise AssertionError("Expected 413 for oversized request")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 413
 
             # Wrong Content-Type rejected with 415
             plain_req = urllib.request.Request(
@@ -204,10 +231,15 @@ def test_ui_and_animations() -> None:
     assert abs(pick_primary_percent(agy, app_snap, "gapp_min", c_off) - 7.9) < 1e-6
     assert "App" not in build_tooltip(agy, app_snap, None, c_off)
 
-    # 2) Transparent tray icon outer corners have alpha == 0
+    # 2) Transparent tray icon outer corners have alpha == 0 & App blue ring supported
     ic = make_tray_icon(85.0, "ok")
     img = ic.pixmap(64, 64).toImage()
     assert img.pixelColor(0, 0).alpha() == 0, "Tray icon background must be transparent"
+    ic_app = make_tray_icon(85.0, "ok", is_app=True)
+    img_app = ic_app.pixmap(64, 64).toImage()
+    # Top of ring (32, 5) should be App blue (B > R) rather than coral (R > B)
+    ring_px = img_app.pixelColor(32, 5)
+    assert ring_px.blue() > ring_px.red(), f"Expected App blue ring pixel, got {ring_px.name()}"
 
     # 3) ToggleSwitch & GlassChipToggle animations
     sw = ToggleSwitch(False)
@@ -242,9 +274,17 @@ def test_ui_and_animations() -> None:
     w.update_data(agy, app_snap, custom2, None)
     assert w._ring_rows["custom-1"] is old_row and abs(old_row._roll_to - 42.0) < 0.2
 
+    # Transient AGY error keeps existing rows in-place (ZERO rebuild/flicker) & surfaces tooltip
+    agy_row_before = w._ring_rows["gemini-5h"]
     agy_err = ProviderSnapshot(status="error", message="查询超时", groups=agy.groups, fetched_at=agy.fetched_at)
     w.update_data(agy_err, app_snap, custom2, None)
+    assert w._ring_rows["gemini-5h"] is agy_row_before
     assert "查询超时" in w._refresh_btn.toolTip()
+
+    # Custom error without groups triggers rebuild so error label is rendered
+    custom_err = ProviderSnapshot(status="error", message="自定义命令退出码 1", fetched_at=datetime.now(timezone.utc))
+    w.update_data(agy, app_snap, custom_err, None)
+    assert any(lbl.text() == "自定义命令退出码 1" for lbl in w.findChildren(QLabel))
 
     # 5) Refresh spin & smooth settle
     w.set_refreshing(True)
@@ -277,13 +317,23 @@ def test_ui_and_animations() -> None:
     w.update_data(agy_flip, app_snap, None, None)
     assert "gemini-5h" in w._rail_items and "gemini-weekly" not in w._rail_items
 
-    # 7) Stationary morph guard
+    # 7) Stationary morph guard + mid-morph update_data must NOT shrink/clip morph canvas
     cfg.collapsed = False
+    w.update_data(agy, None, None, None)
+    cfg.collapsed = True
     w.animate_collapse_toggle()
-    _pump(120)
+    _pump(180)
     assert w.is_morphing()
-    _pump(480)
+    geom_before = w.geometry()
+    w.update_data(agy, app_snap, None, None)
+    assert w.geometry() == geom_before, "Mid-morph update_data must NOT mutate geometry!"
+    _pump(460)
     assert not w.is_morphing()
+    assert len(w._rail_app_items) > 0, "Pending mid-morph update must apply after morph completes!"
+
+    # Rail countdown updater refreshes tooltip detail
+    w.update_countdowns()
+    assert len(w._row_updaters) > 0
 
     # 8) GlassContextMenu popup & close
     menu = GlassContextMenu(opacity=0.82, parent=w)
@@ -294,31 +344,55 @@ def test_ui_and_animations() -> None:
     menu.close()
     w.hide()
 
-    # 9) SettingsDialog: custom interval preserved, drawer animates smoothly, combo popup works
-    cfg_s = AppConfig(refresh_interval_sec=45, opacity=0.82, show_wave_footer=True)
+    # 9) SettingsDialog: custom interval & threshold preserved, drawer fits 1080p@125%, chips & combo keyboard work
+    cfg_s = AppConfig(refresh_interval_sec=45, notify_threshold=15, opacity=0.82, show_wave_footer=True)
     dlg = SettingsDialog(cfg_s)
     dlg.move(300, 100)
     dlg.show()
     _pump(100)
     assert not dlg._interval_dirty
+    assert not dlg._notify_dirty
+    assert dlg.notify_combo.currentData() == 15
     h0 = dlg.height()
     dlg._toggle_advanced()
     _pump(280)
-    assert dlg.height() > h0 + 80
+    assert dlg.height() > h0 + 70
+    assert dlg.height() <= 830, f"Expanded SettingsDialog too tall for 1080p@125%: {dlg.height()}"
     dlg._toggle_advanced()
     _pump(280)
     assert abs(dlg.height() - h0) <= 12
+
+    # Unchecking both App chips automatically turns off master switch; re-enabling restores both
+    dlg.gapp_5h_sw.setChecked(False)
+    dlg.gapp_wk_sw.setChecked(False)
+    assert not dlg.gapp_sw.isChecked()
+    dlg.gapp_sw.setChecked(True)
+    assert dlg.gapp_5h_sw.isChecked() and dlg.gapp_wk_sw.isChecked()
+
+    # Floating mode disables notify_combo with hint
+    dlg._sync_notify_mode_state("floating")
+    assert not dlg.notify_combo.isEnabled()
+    dlg._sync_notify_mode_state("both")
+    assert dlg.notify_combo.isEnabled()
+
+    # Combo popup open, keyboard navigation, and close
     dlg.metric_combo.showPopup()
     _pump(180)
-    assert dlg.metric_combo._popup_open
-    dlg.metric_combo.hidePopup()
-    _pump(180)
+    assert dlg.metric_combo._popup_open and dlg.metric_combo._glass_popup is not None
+    ev_down = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.NoModifier)
+    dlg.metric_combo._glass_popup.keyPressEvent(ev_down)
+    ev_ret = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+    dlg.metric_combo._glass_popup.keyPressEvent(ev_ret)
+    _pump(120)
     assert not dlg.metric_combo._popup_open
+    assert dlg.metric_combo.currentIndex() == 1
     dlg.close()
 
-    # Verify custom 45s isn't overwritten when _interval_dirty is False
+    # Verify custom 45s & 15% aren't overwritten when not dirty
     if dlg._interval_dirty or cfg_s.refresh_interval_sec in (30, 60, 120, 300, 600):
         raise AssertionError("Custom 45s interval should be preserved!")
+    if dlg._notify_dirty or cfg_s.notify_threshold in (0, 10, 20, 30):
+        raise AssertionError("Custom 15% notify threshold should be preserved!")
     print("PASS UI, animations, tray, menu & settings checks")
 
 
