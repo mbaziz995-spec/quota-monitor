@@ -1,5 +1,7 @@
 # Quota Monitor
 
+**简体中文** | [English](README.en.md)
+
 轻量级 Windows 桌面悬浮小窗 + 任务栏托盘插件，参照浅色磨砂玻璃侧边栏风格设计，用于实时监控 **Antigravity · Gemini** 与 **Gemini App**（`gemini.google.com/usage`）的剩余额度。
 
 > 所有数据仅在本机获取与展示，不读取浏览器 Cookie、不调用私有接口、不上传任何外部服务器。
