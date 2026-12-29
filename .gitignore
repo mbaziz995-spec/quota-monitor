@@ -1,0 +1,18 @@
+# Local user config & cached usage data
+data/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Temp & IDE files
+*.tmp
+*.log
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

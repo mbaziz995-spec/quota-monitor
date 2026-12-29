@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtWidgets import QApplication
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bridge import (
+    GeminiAppBridgeServer,
+    clean_reset_text,
+    load_cached_gemini_app,
+    parse_gemini_app_payload,
+)
+from config import AppConfig
+from providers import ProviderSnapshot, QuotaBucket, QuotaGroup, parse_usage_payload
+from settings_dialog import SettingsDialog
+from ui import QuotaFloatingWidget, build_tooltip, pick_primary_percent
+from widgets import (
+    GlassChipToggle,
+    GlassContextMenu,
+    SegmentedControl,
+    ToggleSwitch,
+    compact_subtitle,
+    make_tray_icon,
+)
+
+
+def _pump(ms: int) -> None:
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def _make_sample_snaps():
+    now = datetime.now(timezone.utc)
+    agy = ProviderSnapshot(
+        status="ok",
+        fetched_at=now,
+        groups=[
+            QuotaGroup(
+                name="Gemini Models",
+                buckets=[
+                    QuotaBucket("gemini-5h", "5小时", "5h", 0.856, now + timedelta(hours=3, minutes=4)),
+                    QuotaBucket("gemini-weekly", "每周", "weekly", 0.079, now + timedelta(hours=11, minutes=49)),
+                ],
+                source="antigravity",
+            ),
+            QuotaGroup(
+                name="Claude & GPT models",
+                buckets=[
+                    QuotaBucket("3p-5h", "5小时", "5h", 0.5, now + timedelta(hours=2)),
+                ],
+                source="antigravity",
+            ),
+        ],
+    )
+    app_snap = ProviderSnapshot(
+        status="ok",
+        fetched_at=now,
+        groups=[
+            QuotaGroup(
+                name="Gemini App",
+                buckets=[
+                    QuotaBucket("gapp-5h", "5小时", "5h", 0.77, None, reset_text="23:54 重置"),
+                    QuotaBucket("gapp-weekly", "每周", "weekly", 1.0, None, reset_text="1月4日19:54 重置"),
+                ],
+                source="gemini_app",
+            )
+        ],
+    )
+    custom = ProviderSnapshot(
+        status="ok",
+        fetched_at=now,
+        groups=[
+            QuotaGroup(
+                name="自定义",
+                buckets=[QuotaBucket("custom-1", "API", "daily", 0.65, None, reset_text="明日重置")],
+                source="custom",
+            )
+        ],
+    )
+    return agy, app_snap, custom
+
+
+def test_providers_and_bridge() -> None:
+    # 1) parse_usage_payload preserves 0.0 and supports snake_case & camelCase
+    groups, _ = parse_usage_payload(
+        {
+            "groups": [
+                {
+                    "display_name": "Gemini Models",
+                    "buckets": [
+                        {"bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0},
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.856},
+                    ],
+                }
+            ]
+        }
+    )
+    assert len(groups) == 1 and [b.window for b in groups[0].buckets] == ["5h", "weekly"]
+    assert groups[0].buckets[1].percent == 0.0
+
+    # 2) clean_reset_text strips decimals properly
+    assert clean_reset_text("重置时间：23:54 5.5% 已用") == "23:54 重置"
+    assert clean_reset_text("重置时间：1月4日19:54 已使用 100%") == "1月4日19:54 重置"
+
+    # 3) percent=1 MUST be 1.0%, NOT 100.0%
+    p1 = parse_gemini_app_payload({"buckets": [{"window": "5h", "percent": 1}]})
+    assert p1 is not None and abs(p1.groups[0].buckets[0].percent - 1.0) < 1e-6
+
+    # 4) reset_text stored on dedicated field (not overloaded display_name)
+    pa = parse_gemini_app_payload({"buckets": [{"window": "5h", "label": "5小时", "remaining_fraction": 0.77, "reset_text": "23:54 重置"}]})
+    b0 = pa.groups[0].buckets[0]
+    assert b0.display_name == "5小时" and b0.reset_text == "23:54 重置"
+    assert compact_subtitle(b0) == "23:54 重置"
+
+    # 5) Bridge server security, query string, exclusive bind, atomic temp cache
+    with tempfile.TemporaryDirectory() as td:
+        cache_path = Path(td) / "gemini_app_usage.json"
+        received: list[ProviderSnapshot] = []
+        srv1 = GeminiAppBridgeServer(lambda s: received.append(s), port=18791, cache_path=cache_path)
+        assert srv1.start(), "First bind on 18791 should succeed"
+        try:
+            # Exclusive bind rejects second listener on same port
+            srv2 = GeminiAppBridgeServer(lambda s: None, port=18791, cache_path=cache_path)
+            assert not srv2.start(), "Second bind on occupied port MUST fail"
+
+            # Query string on /health returns 200
+            with urllib.request.urlopen("http://127.0.0.1:18791/health?t=1", timeout=2) as r:
+                assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
+
+            # Cross-origin POST rejected with 403
+            evil_req = urllib.request.Request(
+                "http://127.0.0.1:18791/gemini-app-usage",
+                data=json.dumps({"buckets": [{"window": "5h", "remaining_fraction": 0.01}]}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(evil_req, timeout=2)
+                raise AssertionError("Expected 403 for cross-origin request")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+
+            # Wrong Content-Type rejected with 415
+            plain_req = urllib.request.Request(
+                "http://127.0.0.1:18791/gemini-app-usage",
+                data=json.dumps({"buckets": [{"window": "5h", "remaining_fraction": 0.5}]}).encode(),
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(plain_req, timeout=2)
+                raise AssertionError("Expected 415 for text/plain request")
+            except urllib.error.HTTPError as e:
+                assert e.code == 415
+
+            # Empty body rejected with 400 (not 413)
+            empty_req = urllib.request.Request(
+                "http://127.0.0.1:18791/gemini-app-usage",
+                data=b"",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(empty_req, timeout=2)
+                raise AssertionError("Expected 400 for empty body")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+
+            # Valid extension POST succeeds & writes cache atomically
+            ok_req = urllib.request.Request(
+                "http://127.0.0.1:18791/gemini-app-usage",
+                data=json.dumps({"buckets": [{"window": "5h", "label": "5小时", "remaining_fraction": 0.77, "reset_text": "23:54 重置"}]}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "chrome-extension://abcdef"},
+                method="POST",
+            )
+            with urllib.request.urlopen(ok_req, timeout=2) as r:
+                assert r.status == 200
+            assert len(received) == 1
+            loaded = load_cached_gemini_app(cache_path)
+            assert loaded is not None and abs(loaded.groups[0].buckets[0].percent - 77.0) < 1e-6
+        finally:
+            srv1.stop()
+    print("PASS providers & bridge checks")
+
+
+def test_ui_and_animations() -> None:
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    agy, app_snap, custom = _make_sample_snaps()
+
+    # 1) Hidden App buckets excluded from pick_primary_percent and tooltip
+    c_off = AppConfig(show_gemini_app=False, tray_metric="gapp_min")
+    assert abs(pick_primary_percent(agy, app_snap, "gapp_min", c_off) - 7.9) < 1e-6
+    assert "App" not in build_tooltip(agy, app_snap, None, c_off)
+
+    # 2) Transparent tray icon outer corners have alpha == 0
+    ic = make_tray_icon(85.0, "ok")
+    img = ic.pixmap(64, 64).toImage()
+    assert img.pixelColor(0, 0).alpha() == 0, "Tray icon background must be transparent"
+
+    # 3) ToggleSwitch & GlassChipToggle animations
+    sw = ToggleSwitch(False)
+    sw.setChecked(True)
+    _pump(60)
+    assert 0.05 < sw._pos_t < 0.99
+    _pump(220)
+    assert sw._pos_t == 1.0
+
+    chip = GlassChipToggle("5小时", False)
+    chip.setChecked(True)
+    _pump(60)
+    assert 0.05 < chip._sel_t < 0.99
+    _pump(220)
+    assert chip._sel_t == 1.0
+
+    # 4) Main widget: wave OFF stops timer, error surfaced in refresh tooltip, custom in-place update
+    cfg = AppConfig(opacity=0.82, show_wave_footer=False, agy_decimal_precision=True, show_gemini_app=True)
+    w = QuotaFloatingWidget(cfg)
+    w.update_data(agy, app_snap, custom, None)
+    w.move(220, 140)
+    w.show()
+    _pump(120)
+    assert not w._wave_timer.isActive()
+
+    custom2 = ProviderSnapshot(
+        status="ok",
+        fetched_at=datetime.now(timezone.utc),
+        groups=[QuotaGroup(name="自定义", buckets=[QuotaBucket("custom-1", "API", "daily", 0.42, None)], source="custom")],
+    )
+    old_row = w._ring_rows["custom-1"]
+    w.update_data(agy, app_snap, custom2, None)
+    assert w._ring_rows["custom-1"] is old_row and abs(old_row._roll_to - 42.0) < 0.2
+
+    agy_err = ProviderSnapshot(status="error", message="查询超时", groups=agy.groups, fetched_at=agy.fetched_at)
+    w.update_data(agy_err, app_snap, custom2, None)
+    assert "查询超时" in w._refresh_btn.toolTip()
+
+    # 5) Refresh spin & smooth settle
+    w.set_refreshing(True)
+    assert w._wave_timer.isActive()
+    _pump(180)
+    assert w._spin_deg > 10.0
+    w.set_refreshing(False)
+    _pump(320)
+    assert w._spin_deg == 0.0 and not w._wave_timer.isActive()
+
+    # 6) Rail min-mode dict re-keying when lowest bucket flips
+    cfg.collapsed = True
+    cfg.rail_agy_metric = "min"
+    w.update_data(agy, app_snap, None, None)
+    assert "gemini-weekly" in w._rail_items
+    agy_flip = ProviderSnapshot(
+        status="ok",
+        fetched_at=datetime.now(timezone.utc),
+        groups=[
+            QuotaGroup(
+                name="Gemini Models",
+                buckets=[
+                    QuotaBucket("gemini-5h", "5小时", "5h", 0.12, None),
+                    QuotaBucket("gemini-weekly", "每周", "weekly", 0.90, None),
+                ],
+                source="antigravity",
+            )
+        ],
+    )
+    w.update_data(agy_flip, app_snap, None, None)
+    assert "gemini-5h" in w._rail_items and "gemini-weekly" not in w._rail_items
+
+    # 7) Stationary morph guard
+    cfg.collapsed = False
+    w.animate_collapse_toggle()
+    _pump(120)
+    assert w.is_morphing()
+    _pump(480)
+    assert not w.is_morphing()
+
+    # 8) GlassContextMenu popup & close
+    menu = GlassContextMenu(opacity=0.82, parent=w)
+    menu.add_action("settings", "打开设置…", lambda: None)
+    menu.popup_at(w.mapToGlobal(QPoint(20, 20)))
+    _pump(180)
+    assert menu.isVisible()
+    menu.close()
+    w.hide()
+
+    # 9) SettingsDialog: custom interval preserved, drawer animates smoothly, combo popup works
+    cfg_s = AppConfig(refresh_interval_sec=45, opacity=0.82, show_wave_footer=True)
+    dlg = SettingsDialog(cfg_s)
+    dlg.move(300, 100)
+    dlg.show()
+    _pump(100)
+    assert not dlg._interval_dirty
+    h0 = dlg.height()
+    dlg._toggle_advanced()
+    _pump(280)
+    assert dlg.height() > h0 + 80
+    dlg._toggle_advanced()
+    _pump(280)
+    assert abs(dlg.height() - h0) <= 12
+    dlg.metric_combo.showPopup()
+    _pump(180)
+    assert dlg.metric_combo._popup_open
+    dlg.metric_combo.hidePopup()
+    _pump(180)
+    assert not dlg.metric_combo._popup_open
+    dlg.close()
+
+    # Verify custom 45s isn't overwritten when _interval_dirty is False
+    if dlg._interval_dirty or cfg_s.refresh_interval_sec in (30, 60, 120, 300, 600):
+        raise AssertionError("Custom 45s interval should be preserved!")
+    print("PASS UI, animations, tray, menu & settings checks")
+
+
+def main() -> None:
+    test_providers_and_bridge()
+    test_ui_and_animations()
+    print("ALL SMOKE TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()
