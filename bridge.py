@@ -6,11 +6,14 @@ import os
 import re
 import socket
 import threading
+import time
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from typing import Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from config import DATA_DIR
 from providers import ProviderSnapshot, QuotaBucket, QuotaGroup, _parse_iso_time
@@ -153,11 +156,39 @@ def parse_gemini_app_payload(raw: dict) -> Optional[ProviderSnapshot]:
     )
 
 
+def load_cached_updated_at(cache_path: Path = CACHE_PATH) -> Optional[datetime]:
+    if not cache_path.exists():
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return _parse_iso_time(raw.get("updated_at"))
+    except Exception:
+        pass
+    return None
+
+
+def load_cached_browser(cache_path: Path = CACHE_PATH) -> str:
+    if not cache_path.exists():
+        return ""
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            b = str(raw.get("browser") or "").strip().lower()
+            if b in ("chrome", "edge"):
+                return b
+    except Exception:
+        pass
+    return ""
+
+
 def load_cached_gemini_app(cache_path: Path = CACHE_PATH) -> Optional[ProviderSnapshot]:
     if not cache_path.exists():
         return None
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not _parse_iso_time(raw.get("updated_at")):
+            return None
         return parse_gemini_app_payload(raw)
     except Exception:
         return None
@@ -173,8 +204,9 @@ def save_cached_gemini_app(raw: dict, cache_path: Path = CACHE_PATH) -> None:
         pass
 
 
-class _ExclusiveHTTPServer(HTTPServer):
+class _ExclusiveHTTPServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = False
+    daemon_threads = True
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -190,23 +222,184 @@ class GeminiAppBridgeServer:
         on_update: Callable[[ProviderSnapshot], None],
         port: int = BRIDGE_PORT,
         cache_path: Path = CACHE_PATH,
+        refresh_interval_sec: int = 60,
     ) -> None:
         self._on_update = on_update
         self._port = port
         self._cache_path = cache_path
+        self._server_id = uuid.uuid4().hex[:8]
         self._refresh_seq = 0
+        self._manual_seq = 0
+        self._push_seq = 0
+        self._refresh_interval_sec = max(15, int(refresh_interval_sec))
+        self._enabled = True
+        self._active_event_clients = 0
+        self._last_ext_seen = 0.0
+        self._last_sync_ack_seq = 0
+        self._last_browser = load_cached_browser(cache_path)
+        self._last_ext_version = ""
+        self._last_push_utc: Optional[datetime] = load_cached_updated_at(cache_path)
+        self._stopping = False
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._httpd: Optional[HTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
-    def request_refresh(self) -> int:
-        with self._lock:
+    def set_refresh_interval(self, seconds: int) -> None:
+        with self._cond:
+            self._refresh_interval_sec = max(15, int(seconds))
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._cond:
+            val = bool(enabled)
+            if self._enabled != val:
+                self._enabled = val
+                self._cond.notify_all()
+
+    def is_enabled(self) -> bool:
+        with self._cond:
+            return self._enabled
+
+    def get_refresh_interval(self) -> int:
+        with self._cond:
+            return self._refresh_interval_sec
+
+    def request_refresh(self, manual: bool = False) -> int:
+        with self._cond:
             self._refresh_seq += 1
+            if manual:
+                self._manual_seq += 1
+            self._cond.notify_all()
             return self._refresh_seq
 
     def get_refresh_seq(self) -> int:
-        with self._lock:
+        with self._cond:
             return self._refresh_seq
+
+    def get_manual_seq(self) -> int:
+        with self._cond:
+            return self._manual_seq
+
+    def get_push_seq(self) -> int:
+        with self._cond:
+            return self._push_seq
+
+    def get_last_browser(self) -> str:
+        with self._cond:
+            return self._last_browser
+
+    def get_ext_version(self) -> str:
+        with self._cond:
+            return self._last_ext_version
+
+    def has_connected_extension(self, recent_sec: float = 12.0) -> bool:
+        with self._cond:
+            if self._active_event_clients > 0:
+                return True
+            if self._last_ext_seen <= 0.0:
+                return False
+            return (time.monotonic() - self._last_ext_seen) <= recent_sec
+
+    def has_sync_ack_for(self, req_seq: int) -> bool:
+        with self._cond:
+            return self._last_sync_ack_seq >= req_seq
+
+    def _needs_sync_locked(self) -> bool:
+        if not self._enabled:
+            return False
+        if self._last_push_utc is None:
+            return True
+        age = (datetime.now(timezone.utc) - self._last_push_utc).total_seconds()
+        return age >= max(30, self._refresh_interval_sec - 10) or age < -60
+
+    def _record_client_hint(
+        self,
+        browser: str = "",
+        syncing: bool = False,
+        is_ext: bool = False,
+        ext_version: str = "",
+    ) -> None:
+        b = (browser or "").strip().lower()
+        ver = (ext_version or "").strip()[:16]
+        with self._cond:
+            if b in ("chrome", "edge"):
+                self._last_browser = b
+                is_ext = True
+            if ver:
+                self._last_ext_version = ver
+                is_ext = True
+            if is_ext or syncing:
+                self._last_ext_seen = time.monotonic()
+            if syncing:
+                self._last_sync_ack_seq = max(self._last_sync_ack_seq, self._refresh_seq)
+
+    def _record_push(
+        self,
+        browser: str = "",
+        ext_version: str = "",
+        fetched_at: Optional[datetime] = None,
+    ) -> None:
+        b = (browser or "").strip().lower()
+        ver = (ext_version or "").strip()[:16]
+        with self._cond:
+            self._push_seq += 1
+            self._last_ext_seen = time.monotonic()
+            self._last_sync_ack_seq = max(self._last_sync_ack_seq, self._refresh_seq)
+            self._last_push_utc = fetched_at or datetime.now(timezone.utc)
+            if b in ("chrome", "edge"):
+                self._last_browser = b
+            if ver:
+                self._last_ext_version = ver
+
+    def get_health_payload(self) -> dict:
+        with self._cond:
+            return {
+                "ok": True,
+                "service": "quota-monitor",
+                "server_id": self._server_id,
+                "enabled": self._enabled,
+                "refresh_seq": self._refresh_seq,
+                "manual_seq": self._manual_seq,
+                "refresh_interval_sec": self._refresh_interval_sec,
+                "needs_sync": self._needs_sync_locked(),
+            }
+
+    def wait_for_manual_event(
+        self,
+        client_server_id: str,
+        since_manual: int,
+        timeout_sec: float = 20.0,
+        since_refresh: Optional[int] = None,
+    ) -> dict:
+        timeout = max(0.2, min(20.0, float(timeout_sec)))
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            self._active_event_clients += 1
+            self._last_ext_seen = time.monotonic()
+            try:
+                while not self._stopping:
+                    same_server = not client_server_id or client_server_id == self._server_id
+                    manual_unchanged = self._manual_seq <= since_manual
+                    refresh_unchanged = since_refresh is None or self._refresh_seq <= since_refresh
+                    if not (same_server and manual_unchanged and refresh_unchanged):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(timeout=rem)
+            finally:
+                self._active_event_clients = max(0, self._active_event_clients - 1)
+                self._last_ext_seen = time.monotonic()
+            return {
+                "ok": True,
+                "service": "quota-monitor",
+                "server_id": self._server_id,
+                "enabled": self._enabled,
+                "refresh_seq": self._refresh_seq,
+                "manual_seq": self._manual_seq,
+                "refresh_interval_sec": self._refresh_interval_sec,
+                "needs_sync": self._needs_sync_locked(),
+            }
 
     def start(self) -> bool:
         callback = self._on_update
@@ -245,13 +438,46 @@ class GeminiAppBridgeServer:
                 self.wfile.flush()
 
             def do_GET(self) -> None:  # noqa: N802
-                route = urlparse(self.path).path
+                parsed = urlparse(self.path)
+                route = parsed.path
+                qs = parse_qs(parsed.query)
+                browser = (qs.get("browser") or [""])[0]
+                ext_ver = (qs.get("v") or [""])[0]
+                origin = (self.headers.get("Origin") or "").lower()
+                is_ext = origin.startswith(("chrome-extension://", "edge-extension://", "moz-extension://"))
                 if route == "/health":
-                    self._send_json(200, {
-                        "ok": True,
-                        "service": "quota-monitor",
-                        "refresh_seq": server_ref.get_refresh_seq(),
-                    })
+                    syncing = (qs.get("syncing") or ["0"])[0] == "1"
+                    if browser or ext_ver or syncing or is_ext:
+                        server_ref._record_client_hint(
+                            browser=browser, syncing=syncing, is_ext=is_ext, ext_version=ext_ver
+                        )
+                    self._send_json(200, server_ref.get_health_payload())
+                    return
+                if route == "/events":
+                    server_ref._record_client_hint(browser=browser, is_ext=True, ext_version=ext_ver)
+                    client_sid = (qs.get("server_id") or [""])[0]
+                    try:
+                        since_manual = int((qs.get("since_manual") or ["0"])[0])
+                    except ValueError:
+                        since_manual = 0
+                    since_refresh: Optional[int] = None
+                    if "since_refresh" in qs:
+                        try:
+                            since_refresh = int(qs["since_refresh"][0])
+                        except ValueError:
+                            since_refresh = 0
+                    try:
+                        timeout_s = float((qs.get("timeout") or ["20"])[0])
+                    except ValueError:
+                        timeout_s = 20.0
+                    self.connection.settimeout(max(5.0, min(25.0, timeout_s + 5.0)))
+                    payload = server_ref.wait_for_manual_event(
+                        client_sid, since_manual, timeout_s, since_refresh=since_refresh
+                    )
+                    try:
+                        self._send_json(200, payload, close_conn=True)
+                    except OSError:
+                        pass
                     return
                 self._send_json(404, {"ok": False})
 
@@ -294,6 +520,13 @@ class GeminiAppBridgeServer:
                     return
                 to_save = dict(raw)
                 to_save["updated_at"] = snap.fetched_at.isoformat() if snap.fetched_at else datetime.now(timezone.utc).isoformat()
+                browser = str(raw.get("browser") or "").strip().lower()
+                ext_ver = str(raw.get("ext_version") or "").strip()[:16]
+                if browser not in ("chrome", "edge"):
+                    browser = server_ref.get_last_browser()
+                if browser in ("chrome", "edge"):
+                    to_save["browser"] = browser
+                server_ref._record_push(browser=browser, ext_version=ext_ver, fetched_at=snap.fetched_at)
                 save_cached_gemini_app(to_save, server_ref._cache_path)
                 callback(snap)
                 self._send_json(200, {"ok": True, "buckets": len(snap.groups[0].buckets)})
@@ -308,6 +541,9 @@ class GeminiAppBridgeServer:
         return True
 
     def stop(self) -> None:
+        with self._cond:
+            self._stopping = True
+            self._cond.notify_all()
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()

@@ -20,6 +20,50 @@ function extractVisibleUsage() {
   const RE_WEEKLY = /(?:weekly|week|7[\s-]*day|每\s*周|周\s*限|7\s*天)/i;
   const RE_DAILY = /(?:daily|24\s*h|每\s*日|今日)/i;
 
+  function periodText(text) {
+    // Durations in a reset label do not describe the quota window.
+    return text
+      .replace(/(?:resets?|refresh(?:es)?)\s+in\s+(?:(?:\d+|five)\s*(?:weeks?|days?|hours?|hrs?|h|minutes?|mins?|m)\s*)+/gi, "")
+      .replace(/(?:(?:\d+|五)\s*(?:周|天|小时|分钟|分)\s*)+后\s*(?:重置|刷新)/g, "")
+      .replace(/(?:剩余时间|距离重置)\s*[:：]?\s*(?:\d+\s*(?:周|天|小时|分钟|分)\s*)+/g, "");
+  }
+
+  function visible(el) {
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (el.closest?.('[hidden],[aria-hidden="true"]')) return false;
+    if (el.getClientRects && !el.getClientRects().length) return false;
+    if (typeof getComputedStyle !== "undefined") {
+      if (getComputedStyle(el).visibility !== "visible") return false;
+      for (let node = el; node; node = node.parentElement) {
+        if (getComputedStyle(node).opacity === "0") return false;
+      }
+    }
+    return true;
+  }
+
+  // Associate direction with the percentage, not with the time left in a window.
+  function readPercent(text, barPct = null) {
+    const match = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(text);
+    if (!match) {
+      if (barPct === null) return null;
+      return /已使用|已用|\bused\b/i.test(text) ? 100 - barPct : barPct;
+    }
+    const value = Number(match[1]);
+    if (value > 100) return null;
+    const before = text.slice(0, match.index).replace(/[\s:：]+$/, "");
+    const after = text.slice(match.index + match[0].length).trimStart();
+    const used = /(?:已使用|已用|\bused)$/i.test(before) || /^(?:已使用|已用|used\b)/i.test(after);
+    const remaining = /(?:剩余|\bremaining|\bleft)$/i.test(before) ||
+      /^(?:剩余(?!\s*时间)|(?:remaining|left)\b(?!\s+time))/i.test(after);
+    if (used && remaining) return null;
+    const result = used ? 100 - value : value;
+    // A progress bar can show either the consumed or the remaining part.
+    if (barPct !== null && Math.min(Math.abs(barPct - value), Math.abs(barPct + value - 100)) > 1) {
+      return null;
+    }
+    return result;
+  }
+
   function findCardText(el) {
     let cur = el;
     let best = "";
@@ -28,9 +72,10 @@ function extractVisibleUsage() {
       const txt = (cur.innerText || "").replace(/\s+/g, " ").trim();
       if (!txt || txt.length > 260) break;
       // NEVER climb into a shared parent holding BOTH 5h ("当前用量") AND weekly ("每周限额")!
-      if (RE_5H.test(txt) && RE_WEEKLY.test(txt)) break;
+      const period = periodText(txt);
+      if (RE_5H.test(period) && RE_WEEKLY.test(period)) break;
       best = txt;
-      if (/\d{1,3}(?:\.\d+)?\s*%/.test(txt) && (RE_5H.test(txt) || RE_WEEKLY.test(txt) || RE_DAILY.test(txt))) {
+      if (/\d{1,3}(?:\.\d+)?\s*%/.test(txt) && detectWindow(period)) {
         return txt;
       }
     }
@@ -45,6 +90,8 @@ function extractVisibleUsage() {
   }
 
   function extractResetText(text) {
+    const relative = text.match(/(?:(?:\d+|五)\s*(?:周|天|小时|分钟|分)\s*)+后\s*(?:重置|刷新)/);
+    if (relative) return relative[0].replace(/\s+/g, "").slice(0, 36);
     const m = text.match(/(?:resets?|refresh(?:es)?|重置时间|重置于|重置|刷新时间|刷新)\s*[:：]?\s*[^。.·|]{0,32}/i);
     return m ? cleanResetText(m[0]) : "";
   }
@@ -63,20 +110,25 @@ function extractVisibleUsage() {
   // Pass 1: Standard ARIA / native progress bars (strictly scoped to one card)
   const bars = Array.from(document.querySelectorAll('[role="progressbar"], progress, [aria-valuenow]'));
   bars.forEach((bar) => {
+    if (!visible(bar)) return;
+    const native = bar.tagName === "PROGRESS";
     const rawNow = bar.getAttribute("aria-valuenow") ?? bar.getAttribute("value");
-    const rawMax = bar.getAttribute("aria-valuemax") ?? bar.getAttribute("max") ?? "100";
+    const rawMax = bar.getAttribute("aria-valuemax") ?? bar.getAttribute("max") ?? (native ? "1" : "100");
     if (rawNow === null) return;
-    const now = parseFloat(rawNow);
-    const max = parseFloat(rawMax) || 100;
-    if (!Number.isFinite(now) || max <= 0) return;
+    const now = native ? (bar.value ?? parseFloat(rawNow)) : parseFloat(rawNow);
+    const max = native ? (bar.max ?? parseFloat(rawMax)) : parseFloat(rawMax);
+    if (!Number.isFinite(now) || !Number.isFinite(max) || max <= 0) return;
 
     const ctx = findCardText(bar);
     if (!ctx) return;
-    const detected = detectWindow(ctx);
+    const detected = detectWindow(periodText(ctx));
     if (!detected) return;
     const pctRaw = Math.max(0, Math.min(100, (now / max) * 100));
-    const isUsed = /(?:已使用|已用|used)/i.test(ctx) && !/(?:剩余|remaining|left)/i.test(ctx);
-    const remainingPct = isUsed ? 100 - pctRaw : pctRaw;
+    const remainingPct = readPercent(ctx, pctRaw);
+    if (remainingPct === null) {
+      byWindow.add(detected.win); // Avoid silently accepting conflicting text in pass 2.
+      return;
+    }
     addBucket(detected.win, detected.label, remainingPct, extractResetText(ctx));
   });
 
@@ -87,8 +139,9 @@ function extractVisibleUsage() {
     const header = lines[i];
     // Skip page title / settings headers that aren't quota cards
     if (/^(?:用量限额|用量设置|额外用量)$/.test(header)) continue;
-    const is5hLine = RE_5H.test(header);
-    const isWeeklyLine = RE_WEEKLY.test(header);
+    const period = periodText(header);
+    const is5hLine = RE_5H.test(period);
+    const isWeeklyLine = RE_WEEKLY.test(period);
     if (!is5hLine && !isWeeklyLine) continue;
     if (is5hLine && isWeeklyLine) continue;
 
@@ -99,17 +152,15 @@ function extractVisibleUsage() {
     for (let j = i + 1; j < Math.min(lines.length, i + 5); j++) {
       const next = lines[j];
       // Stop before the next card or promo banner
-      if (RE_5H.test(next) || RE_WEEKLY.test(next) || /^(?:用量设置|额外用量|使用\s*AI\s*Ultra)/i.test(next)) {
+      const nextPeriod = periodText(next);
+      if (RE_5H.test(nextPeriod) || RE_WEEKLY.test(nextPeriod) || /^(?:用量设置|额外用量|使用\s*AI\s*Ultra)/i.test(next)) {
         break;
       }
       chunkLines.push(next);
     }
     const chunk = chunkLines.join(" ");
-    const pm = chunk.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
-    if (!pm) continue;
-    const num = Math.max(0, Math.min(100, parseFloat(pm[1])));
-    const isUsed = /(?:已使用|已用|used)/i.test(chunk) && !/(?:剩余|remaining|left)/i.test(chunk);
-    const remainingPct = isUsed ? 100 - num : num;
+    const remainingPct = readPercent(chunk);
+    if (remainingPct === null) continue;
     addBucket(targetWin, is5hLine ? "5小时" : "每周", remainingPct, extractResetText(chunk));
   }
 
@@ -120,14 +171,30 @@ function extractVisibleUsage() {
 }
 
 function isUsagePage() {
-  return /\/usage(\/|$|\?)/i.test(location.pathname + location.search);
+  return /^\/(?:u\/\d+\/)?usage\/?$/i.test(location.pathname);
 }
 
-function pushNow() {
+function hasAutoSyncMarker() {
+  return /[?#&]qm_auto_sync=1(?:&|$)/i.test(location.href);
+}
+
+function hasCloseOnSyncMarker() {
+  return /[?#&]qm_close_on_sync=1(?:&|$)/i.test(location.href);
+}
+
+let pageAutoSync = isUsagePage() && hasAutoSyncMarker();
+let pageCloseOnSync = isUsagePage() && hasCloseOnSyncMarker();
+
+function pushNow(onSuccess) {
   if (!isUsagePage()) return false;
   const payload = extractVisibleUsage();
   if (payload.buckets.length > 0) {
-    chrome.runtime.sendMessage({ type: "PUSH_USAGE", payload }, () => {});
+    const url = location.href;
+    const autoSync = pageAutoSync || hasAutoSyncMarker();
+    const closeOnSync = autoSync || pageCloseOnSync || hasCloseOnSyncMarker();
+    chrome.runtime.sendMessage({ type: "PUSH_USAGE", payload, autoSync, closeOnSync }, (res) => {
+      if (!chrome.runtime.lastError && res?.ok && location.href === url) onSuccess?.();
+    });
     return true;
   }
   return false;
@@ -139,47 +206,135 @@ if (typeof module !== "undefined" && module.exports) {
   let lastRefreshSeq = -1;
   let lastUrl = location.href;
   let pushedForPage = false;
-  let retryTimer1 = null;
-  let retryTimer2 = null;
+  let lastPushAt = 0;
+  let syncIntervalMs = 60000;
+  let retryTimers = [];
+  let mutationDebounce = null;
+  let domObserver = null;
+  let autoCloseTimer = null;
+
+  function clearRetryTimers() {
+    for (const id of retryTimers) clearTimeout(id);
+    retryTimers = [];
+    if (mutationDebounce) {
+      clearTimeout(mutationDebounce);
+      mutationDebounce = null;
+    }
+    if (domObserver) {
+      domObserver.disconnect();
+      domObserver = null;
+    }
+    if (autoCloseTimer) {
+      clearTimeout(autoCloseTimer);
+      autoCloseTimer = null;
+    }
+  }
+
+  function markPushed() {
+    pushedForPage = true;
+    lastPushAt = Date.now();
+    if (domObserver) {
+      domObserver.disconnect();
+      domObserver = null;
+    }
+    if (autoCloseTimer) {
+      clearTimeout(autoCloseTimer);
+      autoCloseTimer = null;
+    }
+  }
 
   function scheduleInitialPush() {
-    clearTimeout(retryTimer1);
-    clearTimeout(retryTimer2);
+    clearRetryTimers();
     pushedForPage = false;
     if (!isUsagePage()) return;
-    retryTimer1 = setTimeout(() => {
-      if (pushNow()) pushedForPage = true;
-    }, 2500);
-    // One-shot retry ONLY if initial push did not find buckets yet (slow SPA render)
-    retryTimer2 = setTimeout(() => {
-      if (!pushedForPage && pushNow()) pushedForPage = true;
-    }, 6000);
+    const isAuto = pageAutoSync || hasAutoSyncMarker();
+    // Observe SPA DOM rendering so slow cold starts push the instant quota cards appear.
+    if (typeof MutationObserver !== "undefined" && document.body) {
+      domObserver = new MutationObserver(() => {
+        if (pushedForPage || !isUsagePage()) return;
+        if (mutationDebounce) return;
+        mutationDebounce = setTimeout(() => {
+          mutationDebounce = null;
+          if (!pushedForPage) pushNow(markPushed);
+        }, 300);
+      });
+      domObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+    }
+    // Keep 2500ms and 6000ms checkpoints plus extended cold-start retries up to 16s.
+    const delays = isAuto ? [800, 2500, 6000, 10000, 15000] : [2500, 6000, 11000, 16000];
+    for (const ms of delays) {
+      retryTimers.push(
+        setTimeout(() => {
+          if (!pushedForPage) pushNow(markPushed);
+        }, ms)
+      );
+    }
+    if (isAuto) {
+      autoCloseTimer = setTimeout(() => {
+        if (!pushedForPage) {
+          chrome.runtime.sendMessage({ type: "CLOSE_SELF_TAB" }, () => {});
+        }
+      }, 21000);
+    }
   }
 
   function checkRouteChange() {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
+      if (!isUsagePage()) {
+        // Clear one-shot sync markers once the tab leaves /usage so future manual visits aren't auto-closed.
+        pageAutoSync = false;
+        pageCloseOnSync = false;
+      } else {
+        pageAutoSync = hasAutoSyncMarker();
+        pageCloseOnSync = hasCloseOnSyncMarker();
+      }
       scheduleInitialPush();
     }
   }
 
-  scheduleInitialPush();
-  window.addEventListener("popstate", checkRouteChange);
-  setInterval(pushNow, 60000);
-  // Check SPA navigation + desktop widget Refresh button (lightweight loopback ping every 3s on /usage)
-  setInterval(() => {
+  function syncOnFocus() {
     checkRouteChange();
     if (!isUsagePage()) return;
+    if (document.visibilityState === "visible" && Date.now() - lastPushAt >= 10000) {
+      pushNow(markPushed);
+    }
+  }
+
+  function pollRefreshStatus() {
     chrome.runtime.sendMessage({ type: "CHECK_REFRESH" }, (res) => {
       if (chrome.runtime.lastError || !res || !res.ok) return;
+      if (!isUsagePage() || res.data?.enabled === false) return;
+      const cfgSec = Number(res.data?.refresh_interval_sec);
+      if (Number.isFinite(cfgSec) && cfgSec >= 15) {
+        syncIntervalMs = cfgSec * 1000;
+      }
       const seq = Number(res.data?.refresh_seq ?? 0);
       if (lastRefreshSeq === -1) {
         lastRefreshSeq = seq;
       } else if (seq !== lastRefreshSeq) {
         lastRefreshSeq = seq;
-        if (pushNow()) pushedForPage = true;
+        pushNow(markPushed);
+        return;
+      }
+      if (Date.now() - lastPushAt >= syncIntervalMs) {
+        pushNow(markPushed);
       }
     });
+  }
+
+  scheduleInitialPush();
+  window.addEventListener("popstate", checkRouteChange);
+  document.addEventListener?.("visibilitychange", syncOnFocus);
+  window.addEventListener("focus", syncOnFocus);
+  // Lightweight SPA route watcher (local only); only poll background health on /usage every 15s.
+  let tickCount = 0;
+  setInterval(() => {
+    checkRouteChange();
+    tickCount += 1;
+    if (isUsagePage() && tickCount % 5 === 0) {
+      pollRefreshStatus();
+    }
   }, 3000);
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -193,8 +348,10 @@ if (typeof module !== "undefined" && module.exports) {
         sendResponse({ payload, resp: null });
         return true;
       }
-      chrome.runtime.sendMessage({ type: "PUSH_USAGE", payload }, (resp) => {
-        if (resp && resp.ok) pushedForPage = true;
+      const autoSync = pageAutoSync || hasAutoSyncMarker();
+      const closeOnSync = autoSync || pageCloseOnSync || hasCloseOnSyncMarker();
+      chrome.runtime.sendMessage({ type: "PUSH_USAGE", payload, autoSync, closeOnSync }, (resp) => {
+        if (resp && resp.ok) markPushed();
         sendResponse({ payload, resp });
       });
       return true;

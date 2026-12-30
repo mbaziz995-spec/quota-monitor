@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import ctypes
 import math
 import os
@@ -9,12 +10,14 @@ from typing import Optional
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPoint,
     QPointF,
     QRect,
     QRectF,
+    QTimer,
     Qt,
-    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -31,7 +34,8 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QComboBox, QPushButton, QSlider, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLineEdit, QPushButton, QScrollArea, QSlider, QWidget
+from shiboken6 import isValid as _qt_is_valid
 
 from bridge import clean_reset_text
 from providers import ProviderSnapshot, QuotaBucket, format_countdown
@@ -76,6 +80,7 @@ COL_CORAL = QColor("#F26E3D")
 COL_CRIMSON = QColor("#DF453A")
 COL_SLATE_FULL = QColor("#6E91AA")
 COL_APP_BLUE = QColor("#4E7EF2")
+COL_CODEX = QColor("#0F957D")
 COL_WAVE_BACK = QColor(160, 182, 198, 108)
 COL_WAVE_FRONT = QColor(134, 160, 180, 114)
 COL_WAVE_CREST = QColor(255, 255, 255, 200)
@@ -94,6 +99,8 @@ GLASS_ACCENT_PRESS = QColor(218, 86, 38, 236)
 GLASS_ACCENT_SOFT = QColor(242, 110, 61, 34)
 GLASS_ACCENT_SOFT_EDGE = QColor(242, 110, 61, 118)
 GLASS_ACCENT_TEXT = QColor("#C65022")
+COL_FOCUS_GLOW = QColor(242, 110, 61, 46)
+COL_FOCUS_RING = QColor(242, 110, 61, 186)
 
 
 def clamp_and_snap_pos(
@@ -167,14 +174,15 @@ def lerp_color(a: QColor, b: QColor, t: float) -> QColor:
     )
 
 
-def quota_accent(percent: float, status: str = "ok", is_app: bool = False) -> QColor:
+def quota_accent(percent: float, status: str = "ok", is_app: bool = False, is_codex: bool = False) -> QColor:
     if percent < 20.0:
         return COL_CRIMSON
-    if is_app:
-        # Keep Gemini App 5h and weekly rings unified in the same blue accent (even at 100%)
-        return COL_APP_BLUE
     if percent >= 99.5:
         return COL_SLATE_FULL
+    if is_codex:
+        return COL_CODEX
+    if is_app:
+        return COL_APP_BLUE
     return COL_CORAL
 
 
@@ -303,7 +311,7 @@ def draw_vector_icon(p: QPainter, kind: str, rect: QRectF, color: QColor, width:
         p.setBrush(color)
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(pt(0, 0), 1.4 * s, 1.4 * s)
-    elif kind == "terminal":
+    elif kind in ("terminal", "codex"):
         path = QPainterPath()
         path.moveTo(pt(-4.2, -3.2))
         path.lineTo(pt(-0.8, 0))
@@ -354,7 +362,7 @@ def _is_light_taskbar() -> bool:
     return val_bool
 
 
-def make_tray_icon(percent: Optional[float], status: str = "ok", is_app: bool = False) -> QIcon:
+def make_tray_icon(percent: Optional[float], status: str = "ok", is_app: bool = False, is_codex: bool = False) -> QIcon:
     """Transparent-background quota ring + centered numeral (auto-contrasts light/dark taskbar)."""
     size = 64
     pm = QPixmap(size, size)
@@ -374,7 +382,7 @@ def make_tray_icon(percent: Optional[float], status: str = "ok", is_app: bool = 
 
     fg_default = COL_TEXT_PRIMARY if light_bar else QColor("#F8FAFC")
     if percent is not None:
-        arc_pen = QPen(quota_accent(percent, status, is_app=is_app), 7.0)
+        arc_pen = QPen(quota_accent(percent, status, is_app, is_codex), 7.0)
         arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(arc_pen)
         span = int(-round((max(0.0, min(100.0, percent)) / 100.0) * 360 * 16))
@@ -402,11 +410,217 @@ def make_tray_icon(percent: Optional[float], status: str = "ok", is_app: bool = 
     return QIcon(pm)
 
 
-def _animate_float(owner, target_attr: str, start: float, end: float, duration: int = 200, curve=QEasingCurve.Type.OutCubic, on_change=None) -> QVariantAnimation:
-    existing = getattr(owner, f"_{target_attr}_anim", None)
+MAX_ANIMATION_HZ = 240.0
+
+
+def target_refresh_hz() -> float:
+    """Detect the highest attached monitor refresh rate, capped at 240Hz."""
+    hz = 60.0
+    try:
+        screens = QGuiApplication.screens()
+        if screens:
+            hz = max((float(s.refreshRate()) for s in screens if s.refreshRate() and s.refreshRate() > 0), default=60.0)
+        else:
+            primary = QGuiApplication.primaryScreen()
+            if primary and primary.refreshRate() > 0:
+                hz = float(primary.refreshRate())
+    except Exception:
+        hz = 60.0
+    return max(60.0, min(MAX_ANIMATION_HZ, hz))
+
+
+def frame_interval_ms() -> int:
+    return max(4, int(round(1000.0 / target_refresh_hz())))
+
+
+class _HighResTimerScope:
+    """Refcounted 1ms Windows multimedia timer resolution ONLY while animations are running."""
+
+    def __init__(self) -> None:
+        self._count = 0
+        atexit.register(self.release_all)
+
+    def acquire(self) -> None:
+        if os.name != "nt":
+            return
+        if self._count == 0:
+            try:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            except Exception:
+                return
+        self._count += 1
+
+    def release(self) -> None:
+        if os.name != "nt" or self._count <= 0:
+            return
+        self._count -= 1
+        if self._count == 0:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+    def release_all(self) -> None:
+        if os.name != "nt" or self._count <= 0:
+            return
+        self._count = 0
+        try:
+            ctypes.windll.winmm.timeEndPeriod(1)
+        except Exception:
+            pass
+
+
+_WIN_TIMER_SCOPE = _HighResTimerScope()
+
+
+class _FrameClock(QObject):
+    """Single shared high-refresh (up to 240Hz) frame clock for all animations."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._anims: list["HighRefreshAnimation"] = []
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.timeout.connect(self._tick)
+
+    def add(self, anim: "HighRefreshAnimation") -> None:
+        if anim not in self._anims:
+            self._anims.append(anim)
+        if not self._timer.isActive():
+            _WIN_TIMER_SCOPE.acquire()
+            self._timer.start(frame_interval_ms())
+
+    def remove(self, anim: "HighRefreshAnimation") -> None:
+        try:
+            self._anims.remove(anim)
+        except ValueError:
+            pass
+        if not self._anims and self._timer.isActive():
+            self._timer.stop()
+            _WIN_TIMER_SCOPE.release()
+
+    def _tick(self) -> None:
+        if not self._anims:
+            self._timer.stop()
+            _WIN_TIMER_SCOPE.release()
+            return
+        now = time.perf_counter()
+        for anim in list(self._anims):
+            if not _qt_is_valid(anim):
+                self.remove(anim)
+                continue
+            if anim._running:
+                try:
+                    anim._advance(now)
+                except RuntimeError:
+                    anim._running = False
+                    self.remove(anim)
+        if not self._anims and self._timer.isActive():
+            self._timer.stop()
+            _WIN_TIMER_SCOPE.release()
+
+
+_FRAME_CLOCK: Optional[_FrameClock] = None
+
+
+def _get_frame_clock() -> _FrameClock:
+    global _FRAME_CLOCK
+    if _FRAME_CLOCK is None:
+        _FRAME_CLOCK = _FrameClock()
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(_WIN_TIMER_SCOPE.release_all)
+    return _FRAME_CLOCK
+
+
+class HighRefreshAnimation(QObject):
+    """Drop-in QVariantAnimation replacement driven by a shared up-to-240Hz PreciseTimer clock."""
+
+    valueChanged = Signal(object)
+    finished = Signal()
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._duration_ms = 200
+        self._start_val = 0.0
+        self._end_val = 1.0
+        self._easing = QEasingCurve(QEasingCurve.Type.OutCubic)
+        self._running = False
+        self._start_t = 0.0
+        self.destroyed.connect(self._on_destroyed)
+
+    def _on_destroyed(self) -> None:
+        self._running = False
+        if _FRAME_CLOCK is not None:
+            _FRAME_CLOCK.remove(self)
+
+    def setDuration(self, ms: int) -> None:  # noqa: N802
+        self._duration_ms = max(0, int(ms))
+
+    def setStartValue(self, val: float) -> None:  # noqa: N802
+        self._start_val = float(val)
+
+    def setEndValue(self, val: float) -> None:  # noqa: N802
+        self._end_val = float(val)
+
+    def setEasingCurve(self, curve) -> None:  # noqa: N802
+        self._easing = curve if isinstance(curve, QEasingCurve) else QEasingCurve(curve)
+
+    def isRunning(self) -> bool:  # noqa: N802
+        return self._running
+
+    def start(self) -> None:
+        if self._duration_ms <= 0:
+            self._running = False
+            _get_frame_clock().remove(self)
+            self.valueChanged.emit(self._end_val)
+            self.finished.emit()
+            return
+        self._start_t = time.perf_counter()
+        self._running = True
+        _get_frame_clock().add(self)
+
+    def stop(self) -> None:
+        if self._running:
+            self._running = False
+            if _FRAME_CLOCK is not None:
+                _FRAME_CLOCK.remove(self)
+
+    def _advance(self, now: float) -> None:
+        if not self._running:
+            return
+        dur_s = max(1e-6, self._duration_ms / 1000.0)
+        progress = min(1.0, max(0.0, (now - self._start_t) / dur_s))
+        eased = self._easing.valueForProgress(progress)
+        val = self._start_val + (self._end_val - self._start_val) * eased
+        self.valueChanged.emit(val)
+        if progress >= 1.0 and self._running:
+            self._running = False
+            if _FRAME_CLOCK is not None:
+                _FRAME_CLOCK.remove(self)
+            self.finished.emit()
+
+
+def new_animation(owner, slot: str) -> HighRefreshAnimation:
+    """Keep at most one live 240Hz-capable animation per property, including interrupted runs."""
+    existing = getattr(owner, slot, None)
     if existing is not None:
         existing.stop()
-    anim = QVariantAnimation(owner)
+        existing.deleteLater()
+    anim = HighRefreshAnimation(owner)
+    setattr(owner, slot, anim)
+
+    def release():
+        if getattr(owner, slot, None) is anim:
+            setattr(owner, slot, None)
+        anim.deleteLater()
+
+    anim.finished.connect(release)
+    return anim
+
+
+def _animate_float(owner, target_attr: str, start: float, end: float, duration: int = 200, curve=QEasingCurve.Type.OutCubic, on_change=None) -> HighRefreshAnimation:
+    anim = new_animation(owner, f"_{target_attr}_anim")
     anim.setDuration(duration)
     anim.setStartValue(float(start))
     anim.setEndValue(float(end))
@@ -419,9 +633,97 @@ def _animate_float(owner, target_attr: str, start: float, end: float, duration: 
         owner.update()
 
     anim.valueChanged.connect(_step)
-    setattr(owner, f"_{target_attr}_anim", anim)
     anim.start()
     return anim
+
+
+class HoverHighlight:
+    """One interruptible highlight per group, independent of the selected item."""
+
+    def __init__(self, owner: QWidget) -> None:
+        self.owner = owner
+        self.rect = QRectF()
+        self.alpha = 0.0
+        self.target = QRectF()
+
+    def move_to(self, rect: Optional[QRectF]) -> None:
+        target = QRectF(rect) if rect else QRectF()
+        if self.target == target:
+            return
+        self.target = target
+        entering = not target.isEmpty()
+        if entering and self.alpha < 0.01:
+            self.rect = target.adjusted(3, 1, -3, -1)
+        start, opacity = self.rect, self.alpha
+        end = target if entering else start.adjusted(3, 1, -3, -1)
+        anim = new_animation(self.owner, "_highlight_anim")
+        anim.setDuration(165 if entering else 185)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic if entering else QEasingCurve.Type.InOutQuad)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+
+        def step(t):
+            self.rect = QRectF(start.topLeft() * (1 - t) + end.topLeft() * t,
+                               start.bottomRight() * (1 - t) + end.bottomRight() * t)
+            self.alpha = opacity + (float(entering) - opacity) * t
+            self.owner.update()
+
+        anim.valueChanged.connect(step)
+        anim.start()
+
+    def paint(self, p: QPainter, radius: float, fill: QColor = GLASS_BTN_FILL,
+              edge: QColor = GLASS_BTN_SPEC) -> None:
+        if self.alpha < 0.001:
+            return
+        p.save()
+        p.setOpacity(p.opacity() * self.alpha)
+        p.setBrush(fill)
+        p.setPen(QPen(edge, 1.0))
+        p.drawRoundedRect(self.rect, radius, radius)
+        p.restore()
+
+
+class HoverSurface(QFrame):
+    """Draw behind child rows so moving the highlight never changes hit areas."""
+
+    def __init__(self, settings=False):
+        super().__init__()
+        self._settings = settings
+        self.highlight = HoverHighlight(self)
+        self._active_row = None
+
+    def watch_row(self, row):
+        row.installEventFilter(self)
+
+    def clear_hover(self):
+        self._active_row = None
+        self.highlight.move_to(None)
+
+    def leaveEvent(self, event):
+        self.clear_hover()
+        super().leaveEvent(event)
+
+    def eventFilter(self, row, event):
+        kind = event.type()
+        if kind == QEvent.Type.Enter or (kind in (QEvent.Type.Resize, QEvent.Type.Move)
+                                         and row is self._active_row):
+            if row.isEnabled():
+                self._active_row = row
+                inset = 5 if self._settings else 1
+                self.highlight.move_to(QRectF(row.geometry()).adjusted(inset, 1, -inset, -1))
+        elif row is self._active_row and kind in (QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            self.clear_hover()
+        return super().eventFilter(row, event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._settings:
+            self.highlight.paint(p, 9, QColor(84, 114, 151, 22), QColor(84, 114, 151, 20))
+        else:
+            self.highlight.paint(p, 12, QColor(255, 255, 255, 120), QColor(255, 255, 255, 200))
+        p.end()
 
 
 class VectorIconButton(QPushButton):
@@ -462,12 +764,12 @@ class VectorIconButton(QPushButton):
         if self._hover_t > 0.01:
             r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
             # Subtle translucent glass tint — never flat opaque white!
-            p.setBrush(QColor(255, 255, 255, int(round(68 * self._hover_t))))
+            p.setBrush(QColor(255, 255, 255, int(round(155 * self._hover_t))))
             p.setPen(QPen(QColor(255, 255, 255, int(round(130 * self._hover_t))), 1.0))
             p.drawRoundedRect(r, 7, 7)
 
         color = lerp_color(QColor("#535D6B"), COL_TEXT_PRIMARY, self._hover_t)
-        scale = 1.0 - 0.12 * self._press_t
+        scale = 1.0 + 0.10 * self._hover_t - 0.15 * self._press_t
         c = QRectF(self.rect()).center()
         p.translate(c)
         if self._rotation:
@@ -477,99 +779,186 @@ class VectorIconButton(QPushButton):
 
         pad = 4.5
         draw_vector_icon(p, self._icon_kind, QRectF(pad, pad, self.width() - pad * 2, self.height() - pad * 2), color, 1.45)
+        draw_keyboard_focus(self, p, radius=7.0)
         p.end()
 
 
 class ObsidianTooltip(QWidget):
-    """Quay's dark obsidian pill tooltip with smooth slide + fade-in animation."""
+    """One input-transparent bubble follows the current target, even across gaps."""
 
-    def __init__(self) -> None:
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(
-            None,
-            Qt.WindowType.ToolTip
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowDoesNotAcceptFocus,
+            parent,
+            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowTransparentForInput,
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAutoFillBackground(False)
-        self._title = ""
-        self._detail = ""
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._anchor = None
+        self._title = self._detail = ""
+        self._previous = None
         self._alpha_t = 0.0
-        self._base_pos = QPoint(0, 0)
+        self._mix = 1.0
         self._slide_dir = 1
+        self._exiting = False
+        self._leave_timer = QTimer(self)
+        self._leave_timer.setSingleShot(True)
+        self._leave_timer.timeout.connect(self._fade_out)
+        self._motion = HighRefreshAnimation(self)
+        self._motion.setStartValue(0.0)
+        self._motion.setEndValue(1.0)
+        self._motion.valueChanged.connect(self._step)
+        self._motion.finished.connect(self._done)
+
+    def bind(self, widget: QWidget) -> None:
+        """Use the control's existing tooltip text, including live status updates."""
+        widget.installEventFilter(self)
+
+    def eventFilter(self, widget, event):
+        kind = event.type()
+        if kind == QEvent.Type.ToolTip:
+            return True
+        if kind in (QEvent.Type.Hide, QEvent.Type.MouseButtonPress):
+            if widget is self._anchor:
+                self.hide()
+        elif kind == QEvent.Type.Leave:
+            self.hide_smooth(widget)
+        elif kind in (QEvent.Type.Enter, QEvent.Type.ToolTipChange) or (
+                kind == QEvent.Type.MouseMove and isinstance(widget, SectionActionHeader)):
+            if kind != QEvent.Type.ToolTipChange and isinstance(widget, SectionActionHeader):
+                if not widget._compute_action_rect().contains(event.position()):
+                    if not self._leave_timer.isActive() and not self._exiting:
+                        self.hide_smooth(widget)
+                    return False
+            title, _, detail = widget.toolTip().partition("\n")
+            if not title:
+                self.hide_smooth(widget)
+            elif kind == QEvent.Type.ToolTipChange:
+                self.refresh_for(widget, title, detail)
+            elif widget.isVisible() and not QGuiApplication.mouseButtons():
+                self.show_near(widget, title, detail)
+        return super().eventFilter(widget, event)
+
+    def _target_rect(self, anchor: QWidget) -> QRect:
+        origin = anchor.mapToGlobal(anchor.rect().center())
+        screen = QGuiApplication.screenAt(origin) or anchor.screen()
+        avail = screen.availableGeometry().adjusted(5, 5, -5, -5)
+        card = anchor.window().geometry().adjusted(SHADOW_PAD, 0, -SHADOW_PAD, 0)
+        left_room = card.left() - avail.left() - 10
+        right_room = avail.right() - card.right() - 10
+        # Keep the same side across rows, even when the detail length changes.
+        self._slide_dir = 1 if right_room >= left_room else -1
+        lines = self._detail.splitlines()
+        fm = QFontMetrics(make_ui_font(12))
+        width = max(238 if lines else 72, QFontMetrics(make_ui_font(13)).horizontalAdvance(self._title) + 30,
+                    max((fm.horizontalAdvance(line) for line in lines), default=0) + 30)
+        width = min(width, max(1, left_room, right_room))
+        height = 36 + 22 * len(lines)
+        x = card.right() + 10 if self._slide_dir == 1 else card.left() - width - 10
+        y = max(avail.top(), min(origin.y() - height // 2, avail.bottom() - height + 1))
+        return QRect(x, y, width, height)
+
+    def _animate(self, target: QRect, exiting: bool, duration: int) -> None:
+        self._motion.stop()
+        self._exiting = exiting
+        self._start_rect, self._end_rect = self.geometry(), target
+        self._start_alpha = self._alpha_t
+        self._motion.setDuration(duration)
+        self._motion.setEasingCurve(QEasingCurve.Type.InQuad if exiting else QEasingCurve.Type.OutCubic)
+        self._motion.start()
+
+    def _step(self, t: float) -> None:
+        a, b = self._start_rect, self._end_rect
+        self.setGeometry(round(a.x() + (b.x() - a.x()) * t), round(a.y() + (b.y() - a.y()) * t),
+                         round(a.width() + (b.width() - a.width()) * t),
+                         round(a.height() + (b.height() - a.height()) * t))
+        self._alpha_t = self._start_alpha + ((0 if self._exiting else 1) - self._start_alpha) * t
+        if self._previous:
+            self._mix = t
+        self.update()
+
+    def _done(self) -> None:
+        self._previous = None
+        self._mix = 1.0
+        if self._exiting:
+            self.hide()
 
     def show_near(self, anchor_widget: QWidget, title: str, detail: str) -> None:
-        self._title = title
-        self._detail = detail
-        t_font = make_ui_font(12)
-        d_font = make_ui_font(12)
-        tm = QFontMetrics(t_font)
-        dm = QFontMetrics(d_font)
-        tw = tm.horizontalAdvance(title)
-        dw = dm.horizontalAdvance(detail) if detail else 0
-        w = tw + (10 + dw if detail else 0) + 26
-        h = 34
-        self.resize(w, h)
-
-        global_center = anchor_widget.mapToGlobal(QPoint(anchor_widget.width() // 2, anchor_widget.height() // 2))
-        screen = QGuiApplication.screenAt(global_center) or QGuiApplication.primaryScreen()
-        rail_win = anchor_widget.window()
-        left_x = rail_win.geometry().left() + SHADOW_PAD
-        right_x = rail_win.geometry().right() - SHADOW_PAD
-        if screen and right_x + 12 + w > screen.availableGeometry().right():
-            pos_x = left_x - 10 - w
-            self._slide_dir = -1
-        else:
-            pos_x = right_x + 10
-            self._slide_dir = 1
-        self._base_pos = QPoint(pos_x, global_center.y() - h // 2)
-        self.move(self._base_pos.x() - self._slide_dir * 6, self._base_pos.y())
-        self.show()
-        disable_dwm_frame_and_corners(self)
-
-        def _slide(val: float) -> None:
-            dx = int(round((1.0 - val) * -6 * self._slide_dir))
-            self.move(self._base_pos.x() + dx, self._base_pos.y())
-
-        _animate_float(self, "_alpha_t", 0.0, 1.0, 160, QEasingCurve.Type.OutCubic, _slide)
-
-    def hide_smooth(self) -> None:
-        anim = getattr(self, "__alpha_t_anim", None)
-        if anim is not None:
-            anim.stop()
-        if not self.isVisible():
+        self._leave_timer.stop()
+        visible = self.isVisible()
+        same = visible and self._anchor is anchor_widget
+        if same and not self._exiting and (title, detail) == (self._title, self._detail):
             return
-        self.hide()
+        if visible and not same:
+            if not self._previous or self._mix >= 0.5:
+                self._previous = (self._title, self._detail)
+            self._mix = 0.0
+        self._anchor = anchor_widget
+        self._title, self._detail = title, detail
+        target = self._target_rect(anchor_widget)
+        if not visible:
+            self._alpha_t = 0.0
+            self.setGeometry(target.translated(-self._slide_dir * 8, 0))
+            self.show()
+            disable_dwm_frame_and_corners(self)
+        elif same and not self._exiting and target == self._end_rect:
+            # Countdown or quota update. Keep any running transition intact.
+            self.update()
+            return
+        self._animate(target, False, 165 if visible else 185)
 
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def hide_smooth(self, anchor: Optional[QWidget] = None) -> None:
+        if self.isVisible() and (anchor is None or anchor is self._anchor):
+            self._leave_timer.start(65)
+
+    def _fade_out(self) -> None:
+        self._previous = None
+        self._mix = 1.0
+        self._animate(self.geometry().translated(-self._slide_dir * 7, 0), True, 145)
+
+    def hideEvent(self, event) -> None:
+        self._leave_timer.stop()
+        self._motion.stop()
+        self._anchor = self._previous = None
+        self._exiting = False
+        self._alpha_t = 0.0
+        self._mix = 1.0
+        super().hideEvent(event)
+
+    def refresh_for(self, anchor: QWidget, title: str, detail: str) -> None:
+        if self._anchor is anchor and self.isVisible() and not self._exiting and not self._leave_timer.isActive():
+            self.show_near(anchor, title, detail)
+
+    def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         p.fillRect(self.rect(), Qt.GlobalColor.transparent)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        p.setOpacity(max(0.0, min(1.0, self._alpha_t)))
+        p.setOpacity(self._alpha_t)
         p.setBrush(QColor("#1E2229"))
-        p.setPen(QPen(QColor(255, 255, 255, 24), 1))
-        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 10, 10)
+        p.setPen(QPen(QColor(255, 255, 255, 28), 1))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
 
-        t_font = make_ui_font(12)
-        d_font = make_ui_font(12)
-        tm = QFontMetrics(t_font)
-        x = 13
-        p.setFont(t_font)
-        p.setPen(QColor("#FFFFFF"))
-        tw = tm.horizontalAdvance(self._title) + 2
-        p.drawText(QRect(x, 0, tw, self.height()), Qt.AlignmentFlag.AlignVCenter, self._title)
-        x += tw + 8
-        if self._detail:
-            p.setFont(d_font)
-            p.setPen(QColor("#A3AAB5"))
-            p.drawText(QRect(x, 0, self.width() - x - 11, self.height()), Qt.AlignmentFlag.AlignVCenter, self._detail)
+        def text_pair(title: str, detail: str, opacity: float, dy: int) -> None:
+            p.setOpacity(self._alpha_t * opacity)
+            for i, label in enumerate([title, *detail.splitlines()]):
+                y = 7 + i * 22
+                size, color = (12, "#C0CAD8") if i else (13, "#FFFFFF")
+                font = make_ui_font(size)
+                p.setFont(font)
+                p.setPen(QColor(color))
+                rect = QRect(14, y + dy, self.width() - 28, 21)
+                text = QFontMetrics(font).elidedText(label, Qt.TextElideMode.ElideRight, rect.width())
+                p.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+        if self._previous:
+            text_pair(*self._previous, max(0.0, 1 - self._mix * 2), -round(5 * self._mix))
+        text_pair(self._title, self._detail, max(0.0, (self._mix - 0.35) / 0.65), round(5 * (1 - self._mix)))
         p.end()
 
 
@@ -633,7 +1022,7 @@ class RingQuotaRow(QWidget):
         self._show_reset = show_reset
         self._decimal_mode = decimal_mode
         self._title = title
-        self._subtitle = compact_subtitle(bucket) if show_reset else ""
+        self._subtitle = self._reset_label()
         self._hover_t = 0.0
 
         target_frac = bucket.remaining_fraction
@@ -681,7 +1070,7 @@ class RingQuotaRow(QWidget):
         self._bucket = bucket
         self._status = status
         self._show_reset = show_reset
-        self._subtitle = compact_subtitle(bucket) if show_reset else ""
+        self._subtitle = self._reset_label()
         self.setFixedHeight(50 if show_reset else 42)
 
         if abs(bucket.remaining_fraction - old_frac) > 0.002:
@@ -691,9 +1080,14 @@ class RingQuotaRow(QWidget):
         else:
             self.update()
 
+    def _reset_label(self, now=None) -> str:
+        if self._status != "ok":
+            return "上次采集 · 数据较旧" if self._is_app else "刷新失败 · 上次数据"
+        return compact_subtitle(self._bucket, now) if self._show_reset else ""
+
     def update_countdown(self, now: datetime) -> None:
         if self._show_reset:
-            self._subtitle = compact_subtitle(self._bucket, now)
+            self._subtitle = self._reset_label(now)
             self.update()
 
     def enterEvent(self, event) -> None:  # noqa: N802
@@ -709,28 +1103,22 @@ class RingQuotaRow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        lift = -1.0 * self._hover_t
-        ly = round(lift)
-        if self._hover_t > 0.01:
-            r = QRectF(0, 2 + ly, self.width(), self.height() - 4)
-            # Frosted glass hover capsule — keeps coral glow & wallpaper softly visible
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(15, 23, 42, int(round(8 * self._hover_t))))
-            p.drawRoundedRect(r.adjusted(0, 1.5, 0, 1.5), 13, 13)
-            p.setBrush(QColor(255, 255, 255, int(round(78 * self._hover_t))))
-            p.setPen(QPen(QColor(255, 255, 255, int(round(145 * self._hover_t))), 1.0))
-            p.drawRoundedRect(r, 13, 13)
-
+        ly = -round(self._hover_t)
         ring_sz = 32
         ry = round((self.height() - ring_sz) / 2.0 + ly)
         ring_rect = QRectF(8.5, ry + 0.5, ring_sz, ring_sz)
+        p.save()
+        p.translate(ring_rect.center())
+        scale = 1 + 0.07 * self._hover_t
+        p.scale(scale, scale)
+        p.translate(-ring_rect.center())
         track_pen = QPen(COL_RING_TRACK, 2.6)
         track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(track_pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(ring_rect)
 
-        accent = quota_accent(self._bucket.percent, self._status, self._is_app)
+        accent = quota_accent(self._bucket.percent, self._status, self._is_app, self._icon_kind == "codex")
         if self._display_frac > 0.004:
             arc_pen = QPen(accent, 2.6)
             arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -739,24 +1127,27 @@ class RingQuotaRow(QWidget):
 
         ic_color = lerp_color(QColor("#2D333C"), QColor("#111418"), self._hover_t)
         draw_vector_icon(p, self._icon_kind, QRectF(17, ry + 9, 15, 15), ic_color, 1.35)
+        p.restore()
 
         # Clean Quay hierarchy inside compact 268px card: 13px title, 11px subtitle, 20px numeral, 12px unit
         text_x = 50
         num_area_w = 78 if self._decimal_mode else 58
-        text_w = self.width() - text_x - num_area_w
+        text_w = max(24, self.width() - text_x - num_area_w)
 
         t_font = make_ui_font(13)
         p.setFont(t_font)
         p.setPen(COL_TEXT_PRIMARY)
+        title_elided = QFontMetrics(t_font).elidedText(self._title, Qt.TextElideMode.ElideRight, text_w)
 
         if self._show_reset and self._subtitle:
-            p.drawText(QRect(text_x, 6 + ly, text_w, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+            p.drawText(QRect(text_x, 6 + ly, text_w, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_elided)
             s_font = make_ui_font(11)
             p.setFont(s_font)
             p.setPen(QColor("#6E7785"))
-            p.drawText(QRect(text_x, 26 + ly, text_w, 17), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._subtitle)
+            sub_elided = QFontMetrics(s_font).elidedText(self._subtitle, Qt.TextElideMode.ElideRight, text_w)
+            p.drawText(QRect(text_x, 26 + ly, text_w, 17), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sub_elided)
         else:
-            p.drawText(QRect(text_x, ly, text_w, self.height()), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+            p.drawText(QRect(text_x, ly, text_w, self.height()), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_elided)
 
         n_font = make_num_font(20)
         u_font = make_num_font(12)
@@ -809,13 +1200,11 @@ class UtilityRow(QWidget):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def enterEvent(self, event) -> None:  # noqa: N802
-        if self._clickable:
-            _animate_float(self, "_hover_t", self._hover_t, 1.0, 140)
+        _animate_float(self, "_hover_t", self._hover_t, 1.0, 140)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        if self._clickable:
-            _animate_float(self, "_hover_t", self._hover_t, 0.0, 190)
+        _animate_float(self, "_hover_t", self._hover_t, 0.0, 190)
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -829,11 +1218,7 @@ class UtilityRow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        if self._hover_t > 0.01:
-            r = QRectF(2, 1, self.width() - 4, self.height() - 2)
-            p.setBrush(QColor(255, 255, 255, int(round(72 * self._hover_t))))
-            p.setPen(QPen(QColor(255, 255, 255, int(round(135 * self._hover_t))), 1.0))
-            p.drawRoundedRect(r, 10, 10)
+        p.translate(1.5 * self._hover_t, 0)
         draw_vector_icon(p, self._icon_kind, QRectF(7, 8, 15, 15), lerp_color(QColor("#4E5866"), QColor("#1A1D21"), self._hover_t), 1.4)
 
         l_font = make_ui_font(12)
@@ -979,12 +1364,14 @@ class RailItemWidget(QWidget):
         self._tooltip_mgr = tooltip_mgr
         self._tip_title = tip_title
         self._tip_detail = tip_detail
+        self.detail_formatter = None
         self._bucket = bucket
         self._icon_kind = icon_kind
         self._status = status
         self._is_app = is_app
         self._clickable = clickable
         self._hover_t = 0.0
+        self._press_global: Optional[QPoint] = None
         self._display_frac = start_fraction if bucket is not None else 0.0
         self.setFixedSize(40, 38)
         if clickable:
@@ -999,15 +1386,21 @@ class RailItemWidget(QWidget):
         old_frac = self._display_frac
         self._bucket = bucket
         self._tip_title = tip_title
-        self._tip_detail = tip_detail
         self._status = status
+        self.update_tip_detail(tip_detail)
         if abs(bucket.remaining_fraction - old_frac) > 0.002:
             _animate_float(self, "_display_frac", old_frac, bucket.remaining_fraction, 460, QEasingCurve.Type.OutCubic)
         else:
             self._display_frac = bucket.remaining_fraction
+            self.update()
 
     def update_tip_detail(self, tip_detail: str) -> None:
         self._tip_detail = tip_detail
+        self._tooltip_mgr.refresh_for(self, self._tip_title, self._tip_detail)
+
+    def update_countdown(self, now: datetime) -> None:
+        if self._bucket and self.detail_formatter:
+            self.update_tip_detail(self.detail_formatter(self._bucket, now))
 
     def enterEvent(self, event) -> None:  # noqa: N802
         _animate_float(self, "_hover_t", self._hover_t, 1.0, 140)
@@ -1016,16 +1409,28 @@ class RailItemWidget(QWidget):
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         _animate_float(self, "_hover_t", self._hover_t, 0.0, 180)
-        self._tooltip_mgr.hide_smooth()
+        self._tooltip_mgr.hide_smooth(self)
         super().leaveEvent(event)
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global = event.globalPosition().toPoint()
+        super().mousePressEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
-            self._tooltip_mgr.hide_smooth()
-            self.clicked.emit()
-            event.accept()
-            return
+        press = self._press_global
+        self._press_global = None
+        was_click = (
+            self._clickable
+            and event.button() == Qt.MouseButton.LeftButton
+            and press is not None
+            and (event.globalPosition().toPoint() - press).manhattanLength() <= 6
+            and self.rect().contains(event.position().toPoint())
+        )
         super().mouseReleaseEvent(event)
+        if was_click:
+            self._tooltip_mgr.hide_smooth(self)
+            self.clicked.emit()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -1036,7 +1441,11 @@ class RailItemWidget(QWidget):
             p.setPen(QPen(QColor(255, 255, 255, int(round(145 * self._hover_t))), 1.0))
             p.drawRoundedRect(r, 11, 11)
 
-        dy = -self._hover_t * 0.6
+        dy = -self._hover_t
+        p.translate(20, 19)
+        scale = 1.0 + self._hover_t * 0.055
+        p.scale(scale, scale)
+        p.translate(-20, -19)
         if self._bucket is not None:
             ring_rect = QRectF(5, 4 + dy, 30, 30)
             track_pen = QPen(COL_RING_TRACK, 2.4)
@@ -1045,7 +1454,7 @@ class RailItemWidget(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(ring_rect)
 
-            accent = quota_accent(self._bucket.percent, self._status, self._is_app)
+            accent = quota_accent(self._bucket.percent, self._status, self._is_app, self._icon_kind == "codex")
             if self._display_frac > 0.005:
                 arc_pen = QPen(accent, 2.4)
                 arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -1053,6 +1462,10 @@ class RailItemWidget(QWidget):
                 p.drawArc(ring_rect, 90 * 16, int(-round(self._display_frac * 360 * 16)))
 
             draw_vector_icon(p, self._icon_kind, QRectF(13.5, 12.5 + dy, 13, 13), QColor("#2D333C"), 1.3)
+            if self._status != "ok":
+                p.setBrush(QColor("#E79626"))
+                p.setPen(QPen(QColor("#FFFFFF"), 1.2))
+                p.drawEllipse(QPointF(31, 8 + dy), 3.4, 3.4)
         else:
             draw_vector_icon(p, self._icon_kind, QRectF(12, 11 + dy, 16, 16), QColor("#3A4350"), 1.45)
         p.end()
@@ -1071,7 +1484,230 @@ class HairlineDivider(QWidget):
         p.end()
 
 
-class ToggleSwitch(QWidget):
+def draw_keyboard_focus(widget: QWidget, painter: QPainter, radius: float = 8.5) -> None:
+    if widget.property("_overlay_focus"):
+        return
+    if widget.hasFocus():
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        rect = QRectF(widget.rect()).adjusted(1.2, 1.2, -1.2, -1.2)
+        painter.setPen(QPen(COL_FOCUS_GLOW, 2.8))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.setPen(QPen(COL_FOCUS_RING, 1.35))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.restore()
+
+
+class FocusRingOverlay(QWidget):
+    """Smooth gliding coral focus ring for keyboard Tab navigation (never flashes on mouse click)."""
+
+    def __init__(self, host: QWidget, scroll_area: Optional[QScrollArea] = None) -> None:
+        super().__init__(host)
+        self._host = host
+        self._scroll = scroll_area
+        self._target: Optional[QWidget] = None
+        self._radii: dict[QWidget, float] = {}
+        self._rect = QRectF()
+        self._target_rect = QRectF()
+        self._radius = 9.0
+        self._target_radius = 9.0
+        self._alpha = 0.0
+        self._anim: Optional[HighRefreshAnimation] = None
+        self._active = False
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setGeometry(host.rect())
+        host.installEventFilter(self)
+        if scroll_area is not None:
+            scroll_area.verticalScrollBar().valueChanged.connect(self._sync_to_target)
+
+    def watch(self, widget: QWidget, radius: float = 9.0) -> None:
+        widget.setProperty("_overlay_focus", True)
+        self._radii[widget] = radius
+        widget.installEventFilter(self)
+
+    def _in_scroll(self, widget: QWidget) -> bool:
+        return self._scroll is not None and self._scroll.viewport().isAncestorOf(widget)
+
+    def _widget_rect(self, widget: QWidget) -> QRectF:
+        tl = widget.mapTo(self._host, QPoint(0, 0))
+        return QRectF(tl.x(), tl.y(), widget.width(), widget.height()).adjusted(0.8, 0.8, -0.8, -0.8)
+
+    def _sync_to_target(self) -> None:
+        if not self._active or self._target is None or not self._target.isVisible():
+            return
+        r = self._widget_rect(self._target)
+        self._rect = r
+        self._target_rect = r
+        self.update()
+
+    def _animate_to(self, target_rect: QRectF, target_radius: float, target_alpha: float, duration: int) -> None:
+        entering = target_alpha > 0.5
+        if entering and self._alpha < 0.01:
+            self._rect = target_rect.adjusted(3.0, 2.0, -3.0, -2.0)
+            self._radius = target_radius
+        start_rect = QRectF(self._rect)
+        start_radius = self._radius
+        start_alpha = self._alpha
+        end_rect = target_rect if entering else start_rect.adjusted(2.0, 1.5, -2.0, -1.5)
+        self._target_rect = target_rect
+        self._target_radius = target_radius
+
+        anim = new_animation(self, "_anim")
+        anim.setDuration(duration)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic if entering else QEasingCurve.Type.InOutQuad)
+
+        def _step(val: float) -> None:
+            t = float(val)
+            self._rect = QRectF(
+                start_rect.x() + (end_rect.x() - start_rect.x()) * t,
+                start_rect.y() + (end_rect.y() - start_rect.y()) * t,
+                start_rect.width() + (end_rect.width() - start_rect.width()) * t,
+                start_rect.height() + (end_rect.height() - start_rect.height()) * t,
+            )
+            self._radius = start_radius + (target_radius - start_radius) * t
+            self._alpha = start_alpha + (target_alpha - start_alpha) * t
+            self.update()
+
+        anim.valueChanged.connect(_step)
+        anim.start()
+
+    def clear(self, immediate: bool = False) -> None:
+        self._active = False
+        self._target = None
+        if immediate:
+            if self._anim is not None:
+                self._anim.stop()
+            self._alpha = 0.0
+            self.update()
+            return
+        if self._alpha > 0.01:
+            self._animate_to(self._rect, self._radius, 0.0, 130)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        kind = event.type()
+        if obj is self._host:
+            if kind == QEvent.Type.Resize:
+                self.setGeometry(self._host.rect())
+                self.raise_()
+                self._sync_to_target()
+            elif kind in (QEvent.Type.Hide, QEvent.Type.WindowDeactivate):
+                self.clear(immediate=True)
+            return super().eventFilter(obj, event)
+
+        if kind == QEvent.Type.FocusIn and obj in self._radii:
+            reason = event.reason()
+            if reason in (
+                Qt.FocusReason.TabFocusReason,
+                Qt.FocusReason.BacktabFocusReason,
+                Qt.FocusReason.ShortcutFocusReason,
+            ):
+                if self._in_scroll(obj) and self._scroll is not None:
+                    self._scroll.ensureWidgetVisible(obj, 12, 18)
+                self._target = obj
+                self._active = True
+                self.raise_()
+                self._animate_to(self._widget_rect(obj), self._radii[obj], 1.0, 185)
+            else:
+                self.clear()
+        elif kind == QEvent.Type.FocusOut and obj is self._target:
+            def _check_still_focused() -> None:
+                cur = QApplication.focusWidget()
+                if cur is None or cur not in self._radii:
+                    self.clear()
+            QTimer.singleShot(0, _check_still_focused)
+        elif kind in (QEvent.Type.Move, QEvent.Type.Resize) and obj is self._target and self._active:
+            self._sync_to_target()
+        return super().eventFilter(obj, event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._alpha < 0.005 or self._rect.isEmpty():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._target is not None and self._in_scroll(self._target) and self._scroll is not None:
+            vp = self._scroll.viewport()
+            tl = vp.mapTo(self._host, QPoint(0, 0))
+            p.setClipRect(QRectF(tl.x() - 2, tl.y() - 2, vp.width() + 4, vp.height() + 4))
+        p.setOpacity(max(0.0, min(1.0, self._alpha)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(COL_FOCUS_GLOW, 3.0))
+        p.drawRoundedRect(self._rect, self._radius, self._radius)
+        p.setPen(QPen(COL_FOCUS_RING, 1.4))
+        p.drawRoundedRect(self._rect, self._radius, self._radius)
+        p.end()
+
+
+class GlassLineEdit(QLineEdit):
+    """Animate only the background, leaving text, caret and IME to Qt."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self._hover_t = self._focus_t = 0.0
+
+    def enterEvent(self, event):
+        _animate_float(self, "_hover_t", self._hover_t, 1, 145)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        _animate_float(self, "_hover_t", self._hover_t, 0, 180)
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        _animate_float(self, "_focus_t", self._focus_t, 1, 150)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        _animate_float(self, "_focus_t", self._focus_t, 0, 175)
+        super().focusOutEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        edge = lerp_color(GLASS_BTN_EDGE, QColor(83, 110, 147, 145), self._hover_t)
+        p.setPen(QPen(lerp_color(edge, GLASS_ACCENT_FILL, self._focus_t), 1.0))
+        p.setBrush(QColor(255, 255, 255, round(98 + 90 * max(self._hover_t, self._focus_t))))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 9, 9)
+        p.end()
+        super().paintEvent(event)
+
+
+class _KeyboardToggle(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hover_t = 0.0
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def enterEvent(self, event):
+        if self.isEnabled():
+            _animate_float(self, "_hover_t", self._hover_t, 1.0, 140)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        _animate_float(self, "_hover_t", self._hover_t, 0.0, 180)
+        super().leaveEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.EnabledChange:
+            _animate_float(self, "_hover_t", self._hover_t, float(self.isEnabled() and self.underMouse()), 150)
+        super().changeEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Enter, Qt.Key.Key_Return):
+            if not event.isAutoRepeat():
+                self.setChecked(not self.isChecked())
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class ToggleSwitch(_KeyboardToggle):
     """Smooth Quay / iOS style animated pill toggle switch."""
 
     toggled = Signal(bool)
@@ -1106,8 +1742,8 @@ class ToggleSwitch(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         op = 1.0 if self.isEnabled() else 0.42
         p.setOpacity(op)
-        off_col = QColor(15, 23, 42, 32)
-        on_col = GLASS_ACCENT_FILL
+        off_col = lerp_color(QColor(15, 23, 42, 32), QColor(70, 95, 125, 88), self._hover_t)
+        on_col = lerp_color(GLASS_ACCENT_FILL, GLASS_ACCENT_HOVER, self._hover_t)
         track_col = lerp_color(off_col, on_col, self._pos_t)
         border_col = lerp_color(QColor(15, 23, 42, 22), QColor(218, 86, 38, 120), self._pos_t)
         p.setPen(QPen(border_col, 1.0))
@@ -1115,13 +1751,15 @@ class ToggleSwitch(QWidget):
         p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 9.5, 9.5)
 
         kx = 2.5 + self._pos_t * (self.width() - 20.0)
-        knob = QRectF(kx, 2.5, 15.0, 15.0)
+        grow = 0.85 * self._hover_t
+        knob = QRectF(kx, 2.5, 15.0, 15.0).adjusted(-grow, -grow, grow, grow)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(15, 23, 42, 24))
         p.drawEllipse(knob.translated(0, 1.0))
         p.setBrush(QColor(255, 255, 255, 238))
         p.setPen(QPen(QColor(255, 255, 255, 245), 0.8))
         p.drawEllipse(knob)
+        draw_keyboard_focus(self, p, radius=9.5)
         p.end()
 
 
@@ -1133,26 +1771,70 @@ class SegmentedControl(QWidget):
     def __init__(self, options: list[tuple[object, str]], initial: object, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._options = options
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._idx = 0
         for i, (val, _lbl) in enumerate(options):
             if val == initial:
                 self._idx = i
                 break
         self._slide_t = float(self._idx)
+        self.highlight = HoverHighlight(self)
+        self.setMouseTracking(True)
         self.setFixedHeight(30)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def currentData(self):  # noqa: N802
         return self._options[self._idx][0]
 
+    def _select(self, index: int) -> None:
+        if self._idx != index:
+            self._idx = index
+            _animate_float(self, "_slide_t", self._slide_t, float(index), 200)
+            self.changed.emit(self.currentData())
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End):
+            index = {Qt.Key.Key_Left: self._idx - 1, Qt.Key.Key_Right: self._idx + 1,
+                     Qt.Key.Key_Home: 0, Qt.Key.Key_End: len(self._options) - 1}[key]
+            self._select(max(0, min(len(self._options) - 1, index)))
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _index_at(self, x):
+        width = max(1.0, self.width() - 6.0) / len(self._options)
+        return max(0, min(len(self._options) - 1, int((x - 3) // width)))
+
+    def _hover_at(self, pos):
+        if self.isEnabled() and self._options and self.rect().contains(pos.toPoint()):
+            width = (self.width() - 6.0) / len(self._options)
+            x = 3 + self._index_at(pos.x()) * width
+            self.highlight.move_to(QRectF(x, 3, width, self.height() - 6))
+        else:
+            self.highlight.move_to(None)
+
+    def enterEvent(self, event):
+        self._hover_at(event.position())
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self._hover_at(event.position())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.highlight.move_to(None)
+        super().leaveEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.EnabledChange and not self.isEnabled():
+            self.highlight.move_to(None)
+        super().changeEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self.isEnabled() and event.button() == Qt.MouseButton.LeftButton and self._options:
-            seg_w = self.width() / len(self._options)
-            new_idx = max(0, min(len(self._options) - 1, int(event.position().x() // seg_w)))
-            if new_idx != self._idx:
-                self._idx = new_idx
-                _animate_float(self, "_slide_t", self._slide_t, float(new_idx), 200, QEasingCurve.Type.OutCubic)
-                self.changed.emit(self.currentData())
+            if self.rect().contains(event.position().toPoint()):
+                self._select(self._index_at(event.position().x()))
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1176,13 +1858,14 @@ class SegmentedControl(QWidget):
         p.setBrush(QColor(255, 255, 255, 198))
         p.setPen(QPen(GLASS_BTN_SPEC, 1.0))
         p.drawRoundedRect(pill, 7.5, 7.5)
+        self.highlight.paint(p, 7.5, QColor(103, 133, 168, 32), QColor(84, 114, 151, 65))
 
         f = make_ui_font(12)
         for i, (_val, lbl) in enumerate(self._options):
-            active = i == self._idx
             p.setFont(f)
-            p.setPen(COL_TEXT_PRIMARY if active else QColor("#647080"))
+            p.setPen(lerp_color(COL_TEXT_PRIMARY, QColor("#647080"), abs(i - self._slide_t)))
             p.drawText(QRectF(3.0 + i * seg_w, 0, seg_w, self.height()).toRect(), Qt.AlignmentFlag.AlignCenter, lbl)
+        draw_keyboard_focus(self, p, radius=10.0)
         p.end()
 
 
@@ -1262,10 +1945,11 @@ class GlassButton(QPushButton):
 
         p.setFont(make_ui_font(12))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+        draw_keyboard_focus(self, p, radius=self._radius)
         p.end()
 
 
-class GlassChipToggle(QWidget):
+class GlassChipToggle(_KeyboardToggle):
     """Compact checkable frosted-glass pill toggle matching the coral/glass system."""
 
     toggled = Signal(bool)
@@ -1273,9 +1957,9 @@ class GlassChipToggle(QWidget):
     def __init__(self, text: str, checked: bool = True, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._text = text
+        self.setAccessibleName(text)
         self._checked = bool(checked)
         self._sel_t = 1.0 if self._checked else 0.0
-        self._hover_t = 0.0
         self.setFixedHeight(30)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1289,14 +1973,6 @@ class GlassChipToggle(QWidget):
         self._checked = val
         _animate_float(self, "_sel_t", self._sel_t, 1.0 if val else 0.0, 180, QEasingCurve.Type.OutCubic)
         self.toggled.emit(val)
-
-    def enterEvent(self, event) -> None:  # noqa: N802
-        _animate_float(self, "_hover_t", self._hover_t, 1.0, 130)
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        _animate_float(self, "_hover_t", self._hover_t, 0.0, 170)
-        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self.isEnabled() and event.button() == Qt.MouseButton.LeftButton:
@@ -1313,7 +1989,7 @@ class GlassChipToggle(QWidget):
 
         r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         off_bg = lerp_color(GLASS_TRACK_FILL, QColor(255, 255, 255, 92), self._hover_t)
-        on_bg = lerp_color(GLASS_ACCENT_SOFT, QColor(242, 110, 61, 48), self._hover_t)
+        on_bg = lerp_color(GLASS_ACCENT_SOFT, QColor(242, 110, 61, 70), self._hover_t)
         fill = lerp_color(off_bg, on_bg, self._sel_t)
         edge = lerp_color(GLASS_TRACK_BORDER, GLASS_ACCENT_SOFT_EDGE, self._sel_t)
         p.setBrush(fill)
@@ -1324,6 +2000,7 @@ class GlassChipToggle(QWidget):
         p.setFont(make_ui_font(12))
         p.setPen(txt_col)
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
+        draw_keyboard_focus(self, p, radius=9.0)
         p.end()
 
 
@@ -1347,6 +2024,23 @@ class _GlassPopupBase(QWidget):
         self._radius = radius
         self._alpha_t = 0.0
         self._base_pos = QPoint(0, 0)
+        self._hover_idx = -1
+        self.highlight = HoverHighlight(self)
+
+    def _hover_item(self, index: int):
+        self._hover_idx = index
+        self.highlight.move_to(self._item_rects[index] if index >= 0 else None)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if index >= 0 else Qt.CursorShape.ArrowCursor)
+
+    def mouseMoveEvent(self, event):
+        idx = self._hit_index(event.position())
+        if idx != self._hover_idx:
+            self._hover_item(idx)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_item(-1)
+        super().leaveEvent(event)
 
     def _clamp_and_show(self, x: int, y: int, anchor: QPoint, flip_up_y: Optional[int] = None) -> None:
         screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
@@ -1428,7 +2122,6 @@ class GlassContextMenu(_GlassPopupBase):
         super().__init__(opacity=opacity, radius=14.0, parent=parent)
         self._items: list[dict] = []
         self._item_rects: list[Optional[QRectF]] = []
-        self._hover_idx: int = -1
 
     def add_action(self, icon_kind: str, text: str, callback) -> None:
         self._items.append({"type": "action", "icon": icon_kind, "text": text, "cb": callback})
@@ -1463,21 +2156,6 @@ class GlassContextMenu(_GlassPopupBase):
                 return i
         return -1
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        idx = self._hit_index(event.position())
-        if idx != self._hover_idx:
-            self._hover_idx = idx
-            self.setCursor(Qt.CursorShape.PointingHandCursor if idx >= 0 else Qt.CursorShape.ArrowCursor)
-            self.update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        if self._hover_idx != -1:
-            self._hover_idx = -1
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            self.update()
-        super().leaveEvent(event)
-
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             idx = self._hit_index(event.position())
@@ -1493,20 +2171,17 @@ class GlassContextMenu(_GlassPopupBase):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         self._paint_glass_shell(p)
+        self.highlight.paint(p, 9, QColor(255, 255, 255, 190))
         p.setFont(make_ui_font(12))
         for i, (it, r) in enumerate(zip(self._items, self._item_rects)):
             if it["type"] == "sep":
                 p.setPen(QPen(COL_DIVIDER, 1.0))
                 p.drawLine(QPointF(r.left(), r.top()), QPointF(r.right(), r.top()))
                 continue
-            hovered = i == self._hover_idx
-            if hovered:
-                p.setBrush(GLASS_BTN_FILL)
-                p.setPen(QPen(GLASS_BTN_SPEC, 1.0))
-                p.drawRoundedRect(r, 9.0, 9.0)
-            ic_col = COL_TEXT_PRIMARY if hovered else QColor("#535D6B")
+            strength = self.highlight.alpha * max(0, 1 - abs(self.highlight.rect.y() - r.y()) / r.height())
+            ic_col = lerp_color(QColor("#535D6B"), COL_TEXT_PRIMARY, strength)
             draw_vector_icon(p, it["icon"], QRectF(r.left() + 9, r.center().y() - 7, 14, 14), ic_col, 1.45)
-            p.setPen(COL_TEXT_PRIMARY if hovered else QColor("#252B33"))
+            p.setPen(lerp_color(QColor("#252B33"), COL_TEXT_PRIMARY, strength))
             p.drawText(
                 QRect(int(r.left() + 31), int(r.top()), int(r.width() - 39), int(r.height())),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -1521,7 +2196,6 @@ class GlassComboPopup(_GlassPopupBase):
     def __init__(self, owner: "GlassComboBox", opacity: float = 0.88) -> None:
         super().__init__(opacity=opacity, radius=12.0, parent=owner)
         self._owner = owner
-        self._hover_idx = owner.currentIndex()
         self._item_rects: list[QRectF] = []
 
     def popup_under(self, widget: QWidget) -> None:
@@ -1549,23 +2223,15 @@ class GlassComboPopup(_GlassPopupBase):
         self._owner._on_popup_closed()
         super().closeEvent(event)
 
-    def _hit(self, pos: QPointF) -> int:
+    def _hit_index(self, pos: QPointF) -> int:
         for i, r in enumerate(self._item_rects):
             if r.contains(pos):
                 return i
         return -1
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        idx = self._hit(event.position())
-        if idx != self._hover_idx:
-            self._hover_idx = idx
-            self.setCursor(Qt.CursorShape.PointingHandCursor if idx >= 0 else Qt.CursorShape.ArrowCursor)
-            self.update()
-        super().mouseMoveEvent(event)
-
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            idx = self._hit(event.position())
+            idx = self._hit_index(event.position())
             if idx >= 0:
                 self._owner.setCurrentIndex(idx)
                 self._owner.activated.emit(idx)
@@ -1577,14 +2243,9 @@ class GlassComboPopup(_GlassPopupBase):
     def keyPressEvent(self, event) -> None:  # noqa: N802
         count = len(self._item_rects)
         key = event.key()
-        if count > 0 and key == Qt.Key.Key_Down:
-            self._hover_idx = (self._hover_idx + 1) % count
-            self.update()
-            event.accept()
-            return
-        if count > 0 and key == Qt.Key.Key_Up:
-            self._hover_idx = (self._hover_idx - 1) % count if self._hover_idx >= 0 else count - 1
-            self.update()
+        if count > 0 and key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+            index = self._hover_idx if self._hover_idx >= 0 else self._owner.currentIndex()
+            self._hover_item((index + (1 if key == Qt.Key.Key_Down else -1)) % count)
             event.accept()
             return
         if count > 0 and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
@@ -1601,20 +2262,18 @@ class GlassComboPopup(_GlassPopupBase):
         p = QPainter(self)
         self._paint_glass_shell(p)
         cur = self._owner.currentIndex()
+        self.highlight.paint(p, 8, QColor(255, 255, 255, 200))
         p.setFont(make_ui_font(12))
         for i, r in enumerate(self._item_rects):
-            hovered = i == self._hover_idx
             selected = i == cur
-            if hovered or selected:
-                fill = GLASS_BTN_FILL if hovered else QColor(255, 255, 255, 82)
-                p.setBrush(fill)
-                p.setPen(QPen(GLASS_BTN_SPEC if hovered else QColor(255, 255, 255, 140), 1.0))
-                p.drawRoundedRect(r, 8.0, 8.0)
             if selected:
+                p.setBrush(QColor(255, 255, 255, 82))
+                p.setPen(QPen(QColor(255, 255, 255, 140), 1.0))
+                p.drawRoundedRect(r, 8.0, 8.0)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(COL_CORAL)
                 p.drawEllipse(QPointF(r.left() + 12, r.center().y()), 3.0, 3.0)
-            p.setPen(COL_TEXT_PRIMARY if (hovered or selected) else QColor("#374151"))
+            p.setPen(COL_TEXT_PRIMARY if selected else QColor("#374151"))
             p.drawText(
                 QRect(int(r.left() + 23), int(r.top()), int(r.width() - 31), int(r.height())),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -1625,6 +2284,8 @@ class GlassComboPopup(_GlassPopupBase):
 
 class GlassComboBox(QComboBox):
     """QComboBox with frosted-glass trigger, rotating chevron, and custom translucent glass popup."""
+
+    popupOpened = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None, opacity_getter=None) -> None:
         super().__init__(parent)
@@ -1647,11 +2308,20 @@ class GlassComboBox(QComboBox):
     def wheelEvent(self, event) -> None:  # noqa: N802
         event.ignore()
 
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not self._popup_open:
+            self.showPopup()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def showPopup(self) -> None:  # noqa: N802
         if self._popup_open:
             self.hidePopup()
             return
         self._popup_open = True
+        self.popupOpened.emit()
+        _animate_float(self, "_hover_t", self._hover_t, 0.0, 160)
         _animate_float(self, "_open_t", self._open_t, 1.0, 160, QEasingCurve.Type.OutCubic)
         op = float(self._opacity_getter()) if self._opacity_getter is not None else 0.88
         popup = GlassComboPopup(self, opacity=op)
@@ -1688,7 +2358,7 @@ class GlassComboBox(QComboBox):
         r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         fill = lerp_color(GLASS_BTN_FILL, GLASS_BTN_HOVER, max(self._hover_t, self._open_t * 0.7))
         edge = lerp_color(GLASS_BTN_EDGE, QColor(15, 23, 42, 34), self._hover_t)
-        if self._popup_open or self.hasFocus():
+        if self._popup_open or (self.hasFocus() and not self.property("_overlay_focus")):
             edge = QColor(242, 110, 61, 145)
         p.setBrush(fill)
         p.setPen(QPen(edge, 1.0))
@@ -1708,6 +2378,7 @@ class GlassComboBox(QComboBox):
         p.translate(-cr.center())
         draw_vector_icon(p, "chevron_down", cr, QColor("#5F6977"), 1.5)
         p.restore()
+        draw_keyboard_focus(self, p, radius=9.0)
         p.end()
 
 
@@ -1779,11 +2450,433 @@ class GlassSlider(QSlider):
             p.drawEllipse(QPointF(kx, cy), 10.5, 10.5)
 
         # Crisp round glass pearl knob
-        knob_r = 6.5
+        knob_r = 6.5 + 0.8 * self._hover_t
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(15, 23, 42, 26))
         p.drawEllipse(QPointF(kx, cy + 1.0), knob_r, knob_r)
         p.setBrush(QColor(255, 255, 255, 245))
         p.setPen(QPen(COL_CORAL, 2.0))
         p.drawEllipse(QPointF(kx, cy), knob_r, knob_r)
+        draw_keyboard_focus(self, p, radius=9.0)
         p.end()
+
+
+COL_RESET_MINT = QColor("#0F957D")
+
+
+class QuotaToastCard(QWidget):
+    """Frameless Quay frosted-glass desktop notification card for low-quota, reset, and status hints."""
+
+    dismissed = Signal(object)
+
+    CARD_W = 312
+    CARD_H = 74
+    RADIUS = 18
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str,
+        *,
+        kind: str = "low",  # "low" | "reset" | "info"
+        icon_kind: str = "gemini",
+        badge_text: str = "",
+        fraction: Optional[float] = None,
+        opacity: float = 0.94,
+        duration_ms: int = 5500,
+    ) -> None:
+        super().__init__(None)
+        self._title = title
+        self._subtitle = subtitle
+        self._kind = kind
+        self._icon_kind = icon_kind
+        self._badge_text = badge_text
+        self._fraction = None if fraction is None else max(0.0, min(1.0, float(fraction)))
+        self._card_opacity = max(0.75, min(1.0, float(opacity)))
+        self._duration_ms = max(1800, int(duration_ms))
+        self._remaining_ms = float(self._duration_ms)
+        self._progress = 1.0
+        self._alpha_t = 0.0
+        self._hover_t = 0.0
+        self._hovered = False
+        self._closing = False
+        self._target_pos = QPoint(0, 0)
+        self._enter_dx = 0.0
+        self._cur_y = 0.0
+        self._enter_anim: Optional[HighRefreshAnimation] = None
+        self._move_anim: Optional[HighRefreshAnimation] = None
+        self._progress_anim: Optional[HighRefreshAnimation] = None
+        self._progress_started_at = 0.0
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAutoFillBackground(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(self.CARD_W + SHADOW_PAD * 2, self.CARD_H + SHADOW_PAD * 2)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        disable_dwm_frame_and_corners(self)
+
+    def _apply_pos(self) -> None:
+        self.move(int(round(self._target_pos.x() + self._enter_dx)), int(round(self._cur_y)))
+
+    def show_at(self, pos: QPoint) -> None:
+        self._target_pos = QPoint(pos)
+        self._enter_dx = 26.0
+        self._cur_y = float(pos.y())
+        self._alpha_t = 0.0
+        self._apply_pos()
+        self.show()
+
+        anim = new_animation(self, "_enter_anim")
+        anim.setDuration(250)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _step(val: float) -> None:
+            t = float(val)
+            self._alpha_t = t
+            self._enter_dx = 26.0 * (1.0 - t)
+            self._apply_pos()
+            self.update()
+
+        anim.valueChanged.connect(_step)
+        anim.start()
+        self._start_countdown()
+
+    def slide_to(self, pos: QPoint) -> None:
+        self._target_pos = QPoint(pos)
+        if self._closing:
+            return
+        start_y = self._cur_y if self._cur_y != 0.0 or self.y() == 0 else float(self.y())
+        target_y = float(pos.y())
+        if abs(start_y - target_y) < 0.5:
+            self._cur_y = target_y
+            self._apply_pos()
+            return
+        anim = new_animation(self, "_move_anim")
+        anim.setDuration(220)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _step(val: float) -> None:
+            t = float(val)
+            self._cur_y = start_y + (target_y - start_y) * t
+            self._apply_pos()
+
+        anim.valueChanged.connect(_step)
+        anim.start()
+
+    def _start_countdown(self) -> None:
+        if self._closing or self._hovered:
+            return
+        rem = max(80, int(round(self._remaining_ms)))
+        start_p = max(0.0, min(1.0, self._remaining_ms / float(self._duration_ms)))
+        self._progress_started_at = time.monotonic()
+        anim = new_animation(self, "_progress_anim")
+        anim.setDuration(rem)
+        anim.setStartValue(start_p)
+        anim.setEndValue(0.0)
+        anim.setEasingCurve(QEasingCurve.Type.Linear)
+
+        def _step(val: float) -> None:
+            self._progress = max(0.0, min(1.0, float(val)))
+            self.update()
+
+        anim.valueChanged.connect(_step)
+        anim.finished.connect(self.dismiss)
+        anim.start()
+
+    def _pause_countdown(self) -> None:
+        if self._progress_anim is not None and self._progress_anim.isRunning():
+            elapsed_ms = (time.monotonic() - self._progress_started_at) * 1000.0
+            self._remaining_ms = max(600.0, self._remaining_ms - elapsed_ms)
+            self._progress_anim.stop()
+
+    def dismiss(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._progress_anim is not None:
+            self._progress_anim.stop()
+        if self._move_anim is not None:
+            self._move_anim.stop()
+        start_dx = self._enter_dx
+        start_alpha = self._alpha_t
+        anim = new_animation(self, "_enter_anim")
+        anim.setDuration(190)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.InCubic)
+
+        def _step(val: float) -> None:
+            t = float(val)
+            self._alpha_t = max(0.0, start_alpha * (1.0 - t))
+            self._enter_dx = start_dx + 18.0 * t
+            self._apply_pos()
+            self.update()
+
+        def _done() -> None:
+            self.hide()
+            self.dismissed.emit(self)
+            self.deleteLater()
+
+        anim.valueChanged.connect(_step)
+        anim.finished.connect(_done)
+        anim.start()
+
+    def close_immediately(self) -> None:
+        self._closing = True
+        for name in ("_enter_anim", "_move_anim", "_progress_anim"):
+            anim = getattr(self, name, None)
+            if anim is not None:
+                anim.stop()
+        self.hide()
+        self.deleteLater()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._pause_countdown()
+        _animate_float(self, "_hover_t", self._hover_t, 1.0, 140)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        _animate_float(self, "_hover_t", self._hover_t, 0.0, 170)
+        self._start_countdown()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            self.dismiss()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setOpacity(max(0.0, min(1.0, self._alpha_t)))
+
+        card = QRectF(SHADOW_PAD, SHADOW_PAD, self.CARD_W, self.CARD_H)
+        op = self._card_opacity
+        if self._kind == "low":
+            accent = COL_CRIMSON
+            glow_rgb = (232, 82, 68)
+            badge_bg = QColor(223, 69, 58, 22)
+            badge_edge = QColor(223, 69, 58, 56)
+            badge_fg = QColor("#C9352A")
+        elif self._kind == "reset":
+            accent = COL_RESET_MINT
+            glow_rgb = (26, 166, 138)
+            badge_bg = QColor(15, 149, 125, 22)
+            badge_edge = QColor(15, 149, 125, 56)
+            badge_fg = QColor("#0B7A66")
+        else:
+            accent = COL_SLATE_FULL
+            glow_rgb = (110, 145, 170)
+            badge_bg = QColor(110, 145, 170, 22)
+            badge_edge = QColor(110, 145, 170, 52)
+            badge_fg = QColor("#4A677D")
+
+        # Soft multi-pass shadow matching main card
+        for spread, alpha, dy in ((8, 4, 4), (5, 7, 3), (2.5, 10, 2), (1.0, 12, 1)):
+            sr = card.adjusted(-spread, -spread + dy, spread, spread + dy)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(15, 23, 42, alpha))
+            p.drawRoundedRect(sr, self.RADIUS + spread * 0.4, self.RADIUS + spread * 0.4)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(card, self.RADIUS, self.RADIUS)
+        p.save()
+        p.setClipPath(clip)
+
+        # Frosted glass base surface
+        base = QLinearGradient(card.topLeft(), card.bottomLeft())
+        base.setColorAt(0.0, QColor(249, 251, 253, int(round(248 * op))))
+        base.setColorAt(1.0, QColor(236, 241, 247, int(round(245 * op))))
+        p.fillPath(clip, base)
+
+        # Directional ambient accent glow
+        glow = QRadialGradient(QPointF(card.left() + 34, card.center().y()), card.width() * 0.56)
+        glow.setColorAt(0.0, QColor(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(round(56 * op))))
+        glow.setColorAt(0.6, QColor(glow_rgb[0], glow_rgb[1], glow_rgb[2], int(round(18 * op))))
+        glow.setColorAt(1.0, QColor(glow_rgb[0], glow_rgb[1], glow_rgb[2], 0))
+        p.fillRect(card, glow)
+
+        # Left 3px accent bar indicator
+        bar_rect = QRectF(card.left(), card.top() + 14, 3.0, card.height() - 28)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 195))
+        p.drawRoundedRect(bar_rect, 1.5, 1.5)
+
+        # Bottom 2px auto-dismiss progress hairline
+        if self._progress > 0.005:
+            prog_w = card.width() * self._progress
+            p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 110))
+            p.drawRect(QRectF(card.left(), card.bottom() - 2.0, prog_w, 2.0))
+        p.restore()
+
+        # Inner specular highlight + hairline glass border
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 232), 1.25))
+        p.drawRoundedRect(card.adjusted(0.8, 0.8, -0.8, -0.8), self.RADIUS - 0.8, self.RADIUS - 0.8)
+        edge_col = lerp_color(QColor(15, 23, 42, 26), QColor(accent.red(), accent.green(), accent.blue(), 86), 0.25 + 0.35 * self._hover_t)
+        p.setPen(QPen(edge_col, 1.0))
+        p.drawRoundedRect(card, self.RADIUS, self.RADIUS)
+
+        # Left circular quota ring or icon medallion (36x36)
+        ring_d = 36.0
+        ring_rect = QRectF(card.left() + 15.0, card.center().y() - ring_d / 2.0, ring_d, ring_d)
+        if self._fraction is not None:
+            arc_r = ring_rect.adjusted(2.5, 2.5, -2.5, -2.5)
+            p.setPen(QPen(COL_RING_TRACK, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawEllipse(arc_r)
+            span = int(round(-360.0 * 16.0 * self._fraction))
+            if span != 0:
+                p.setPen(QPen(accent, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawArc(arc_r, 90 * 16, span)
+            ic_rect = ring_rect.adjusted(10.0, 10.0, -10.0, -10.0)
+            draw_vector_icon(p, self._icon_kind, ic_rect, COL_TEXT_PRIMARY, 1.45)
+        else:
+            p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 58), 1.0))
+            p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 20))
+            p.drawEllipse(ring_rect)
+            ic_rect = ring_rect.adjusted(10.0, 10.0, -10.0, -10.0)
+            draw_vector_icon(p, self._icon_kind, ic_rect, accent, 1.55)
+
+        # Right percentage pill badge (when provided)
+        right_reserved = 16.0
+        if self._badge_text:
+            num_font = make_num_font(12)
+            p.setFont(num_font)
+            fm_b = QFontMetrics(num_font)
+            bw = max(44, fm_b.horizontalAdvance(self._badge_text) + 16)
+            bh = 24
+            badge_rect = QRectF(card.right() - 14.0 - bw, card.center().y() - bh / 2.0, bw, bh)
+            p.setBrush(badge_bg)
+            p.setPen(QPen(badge_edge, 1.0))
+            p.drawRoundedRect(badge_rect, 8.0, 8.0)
+            p.setPen(badge_fg)
+            p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, self._badge_text)
+            right_reserved = bw + 24.0
+
+        # Hover subtle close X at top-right corner
+        if self._hover_t > 0.02:
+            cr = QRectF(card.right() - 18.0, card.top() + 7.0, 10.0, 10.0)
+            draw_vector_icon(p, "close", cr, QColor(100, 112, 128, int(round(190 * self._hover_t))), 1.35)
+
+        # Center 2-line crisp typography (strictly Weight.Normal / 400)
+        text_left = int(round(ring_rect.right() + 12.0))
+        text_w = max(80, int(round(card.right() - right_reserved - text_left)))
+        title_font = make_ui_font(12)
+        p.setFont(title_font)
+        p.setPen(COL_TEXT_PRIMARY)
+        fm_t = QFontMetrics(title_font)
+        title_elided = fm_t.elidedText(self._title, Qt.TextElideMode.ElideRight, text_w)
+        p.drawText(
+            QRect(text_left, int(card.top() + 16), text_w, 20),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            title_elided,
+        )
+
+        sub_font = make_ui_font(11)
+        p.setFont(sub_font)
+        p.setPen(QColor("#647080"))
+        fm_s = QFontMetrics(sub_font)
+        sub_elided = fm_s.elidedText(self._subtitle, Qt.TextElideMode.ElideRight, text_w)
+        p.drawText(
+            QRect(text_left, int(card.top() + 38), text_w, 18),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            sub_elided,
+        )
+        p.end()
+
+
+class QuotaToastManager(QObject):
+    """Stacks and animates frosted-glass QuotaToastCard alerts at the bottom-right of the screen."""
+
+    MAX_VISIBLE = 4
+    GAP = 8
+    MARGIN = 14
+
+    def __init__(self, opacity_getter, screen_getter=None, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._opacity_getter = opacity_getter
+        self._screen_getter = screen_getter
+        self._cards: list[QuotaToastCard] = []
+
+    def _resolve_avail(self) -> QRect:
+        screen = self._screen_getter() if callable(self._screen_getter) else None
+        screen = screen or QGuiApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+
+    def _slot_pos(self, index: int, card: QuotaToastCard) -> QPoint:
+        avail = self._resolve_avail()
+        x = avail.right() - card.width() + 1 + SHADOW_PAD - self.MARGIN
+        step = card.CARD_H + self.GAP
+        y = avail.bottom() - card.height() + 1 + SHADOW_PAD - self.MARGIN - index * step
+        return QPoint(x, max(avail.top() - SHADOW_PAD + 8, y))
+
+    def show_toast(
+        self,
+        title: str,
+        subtitle: str,
+        *,
+        kind: str = "low",
+        icon_kind: str = "gemini",
+        badge_text: str = "",
+        fraction: Optional[float] = None,
+        duration_ms: int = 5500,
+    ) -> QuotaToastCard:
+        while len(self._cards) >= self.MAX_VISIBLE:
+            oldest = self._cards.pop(0)
+            oldest.dismiss()
+        card = QuotaToastCard(
+            title,
+            subtitle,
+            kind=kind,
+            icon_kind=icon_kind,
+            badge_text=badge_text,
+            fraction=fraction,
+            opacity=float(self._opacity_getter()),
+            duration_ms=duration_ms,
+        )
+        card.dismissed.connect(self._on_card_dismissed)
+        self._cards.append(card)
+        # Newest card enters at bottom slot (index 0); older cards glide smoothly upward.
+        ordered = list(reversed(self._cards))
+        for idx, c in enumerate(ordered):
+            pos = self._slot_pos(idx, c)
+            if c is card:
+                c.show_at(pos)
+            else:
+                c.slide_to(pos)
+        return card
+
+    def _on_card_dismissed(self, card: QuotaToastCard) -> None:
+        if card in self._cards:
+            self._cards.remove(card)
+        for idx, c in enumerate(reversed(self._cards)):
+            c.slide_to(self._slot_pos(idx, c))
+
+    def close_all(self) -> None:
+        cards = list(self._cards)
+        self._cards.clear()
+        for c in cards:
+            c.close_immediately()

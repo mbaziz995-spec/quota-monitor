@@ -144,9 +144,36 @@ def test_providers_and_bridge() -> None:
             srv2 = GeminiAppBridgeServer(lambda s: None, port=18791, cache_path=cache_path)
             assert not srv2.start(), "Second bind on occupied port MUST fail"
 
-            # Query string on /health returns 200
+            # Query string on /health returns 200 and includes server_id, refresh_interval_sec & manual_seq
+            srv1.set_refresh_interval(120)
+            srv1.request_refresh(manual=False)
+            srv1.request_refresh(manual=True)
             with urllib.request.urlopen("http://127.0.0.1:18791/health?t=1", timeout=2) as r:
-                assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
+                health = json.loads(r.read().decode())
+                assert (
+                    r.status == 200
+                    and health["ok"] is True
+                    and bool(health.get("server_id"))
+                    and health["refresh_interval_sec"] == 120
+                    and health["refresh_seq"] == 2
+                    and health["manual_seq"] == 1
+                )
+
+            # Long-poll /events wakes immediately when manual refresh fires
+            import threading, time
+            ev_result = {}
+            def _poll():
+                t0 = time.monotonic()
+                url = f"http://127.0.0.1:18791/events?server_id={health['server_id']}&since_manual=1&timeout=5"
+                with urllib.request.urlopen(url, timeout=6) as r:
+                    ev_result["dt"] = time.monotonic() - t0
+                    ev_result["data"] = json.loads(r.read().decode())
+            th = threading.Thread(target=_poll)
+            th.start()
+            time.sleep(0.12)
+            srv1.request_refresh(manual=True)
+            th.join(timeout=3)
+            assert ev_result.get("data", {}).get("manual_seq") == 2 and ev_result.get("dt", 9) < 1.5
 
             # Cross-origin POST with 4KB body rejected cleanly with 403 (zero Windows TCP RST 10053)
             big_evil = json.dumps({"buckets": [{"window": "5h", "remaining_fraction": 0.01, "pad": "x" * 4000}]}).encode()
@@ -270,15 +297,15 @@ def test_ui_and_animations() -> None:
         fetched_at=datetime.now(timezone.utc),
         groups=[QuotaGroup(name="自定义", buckets=[QuotaBucket("custom-1", "API", "daily", 0.42, None)], source="custom")],
     )
-    old_row = w._ring_rows["custom-1"]
+    old_row = w._ring_rows[("custom", 0, 0, "custom-1")]
     w.update_data(agy, app_snap, custom2, None)
-    assert w._ring_rows["custom-1"] is old_row and abs(old_row._roll_to - 42.0) < 0.2
+    assert w._ring_rows[("custom", 0, 0, "custom-1")] is old_row and abs(old_row._roll_to - 42.0) < 0.2
 
     # Transient AGY error keeps existing rows in-place (ZERO rebuild/flicker) & surfaces tooltip
-    agy_row_before = w._ring_rows["gemini-5h"]
+    agy_row_before = w._ring_rows[("gemini", 0, 0, "gemini-5h")]
     agy_err = ProviderSnapshot(status="error", message="查询超时", groups=agy.groups, fetched_at=agy.fetched_at)
     w.update_data(agy_err, app_snap, custom2, None)
-    assert w._ring_rows["gemini-5h"] is agy_row_before
+    assert w._ring_rows[("gemini", 0, 0, "gemini-5h")] is agy_row_before
     assert "查询超时" in w._refresh_btn.toolTip()
 
     # Custom error without groups triggers rebuild so error label is rendered
@@ -356,8 +383,8 @@ def test_ui_and_animations() -> None:
     h0 = dlg.height()
     dlg._toggle_advanced()
     _pump(280)
-    assert dlg.height() > h0 + 70
-    assert dlg.height() <= 830, f"Expanded SettingsDialog too tall for 1080p@125%: {dlg.height()}"
+    assert dlg.height() > h0 + 70 or dlg._scroll.verticalScrollBar().maximum() > 0
+    assert dlg.height() <= dlg.screen().availableGeometry().height()
     dlg._toggle_advanced()
     _pump(280)
     assert abs(dlg.height() - h0) <= 12
@@ -369,11 +396,22 @@ def test_ui_and_animations() -> None:
     dlg.gapp_sw.setChecked(True)
     assert dlg.gapp_5h_sw.isChecked() and dlg.gapp_wk_sw.isChecked()
 
-    # Floating mode disables notify_combo with hint
+    # Custom frosted-glass desktop toasts work in all display modes (floating / both / tray)
     dlg._sync_notify_mode_state("floating")
-    assert not dlg.notify_combo.isEnabled()
+    assert dlg.notify_combo.isEnabled() and dlg.notify_reset_sw.isEnabled()
     dlg._sync_notify_mode_state("both")
-    assert dlg.notify_combo.isEnabled()
+    assert dlg.notify_combo.isEnabled() and dlg.notify_reset_sw.isEnabled()
+
+    # Frosted-glass toast card rendering, stacking, and immediate cleanup
+    from widgets import QuotaToastManager
+    tm = QuotaToastManager(opacity_getter=lambda: 0.9, screen_getter=lambda: dlg.screen())
+    c1 = tm.show_toast("Antigravity · 5小时限额偏低", "低于 20% · 1小时后重置", kind="low", icon_kind="gemini", badge_text="12%", fraction=0.12)
+    c2 = tm.show_toast("Codex · 每周限额已重置", "已恢复至 100% · 满额可用", kind="reset", icon_kind="codex", badge_text="100%", fraction=1.0)
+    _pump(180)
+    assert c1.isVisible() and c2.isVisible()
+    assert c1.y() < c2.y()  # Older toast glides upward cleanly above newest toast
+    tm.close_all()
+    _pump(60)
 
     # Combo popup open, keyboard navigation, and close
     dlg.metric_combo.showPopup()

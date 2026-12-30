@@ -2,7 +2,7 @@ const statusEl = document.getElementById("status");
 document.getElementById("syncBtn").addEventListener("click", async () => {
   statusEl.textContent = "正在读取当前页面…";
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url || !tab.url.includes("gemini.google.com")) {
+  if (!tab?.url || !/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?usage\/?(?:[?#]|$)/i.test(tab.url)) {
     statusEl.textContent = "请先切换到 gemini.google.com/usage 标签页。";
     return;
   }
@@ -17,7 +17,7 @@ document.getElementById("syncBtn").addEventListener("click", async () => {
     }
     const n = res.payload?.buckets?.length || 0;
     if (n === 0) {
-      statusEl.textContent = "页面上暂未识别到进度条（确认已在“用量限制”页面）。";
+      statusEl.textContent = "页面上暂未识别到进度条（确认已在“用量限额”页面）。";
       return;
     }
     if (res.resp?.ok) {
