@@ -56,6 +56,8 @@ class RegressionTests(unittest.TestCase):
         self.patched(ui, "GeminiAppBridgeServer", lambda cb: self.bridge)
         self.silent_launch = self.patched(ui, "launch_silent_gemini_usage_sync", Mock(return_value=True))
         self.browser_running = self.patched(ui, "is_chromium_browser_running", Mock(return_value=False))
+        self.patched(ui, "is_fullscreen_app_active", Mock(return_value=False))
+        self.patched(widgets, "is_fullscreen_app_active", Mock(return_value=False))
 
     def controller(self):
         c = ui.QuotaMonitorController(self.cfg)
@@ -1063,6 +1065,46 @@ class RegressionTests(unittest.TestCase):
         ):
             self.assertTrue(providers.open_gemini_app("chrome"))
             self.assertEqual(popen.call_args.args[0], ["C:/chrome.exe", providers.GEMINI_APP_HOME_URL])
+
+    def test_fullscreen_app_yields_topmost(self):
+        self.cfg.always_on_top = True
+        with (
+            patch.object(ui, "is_fullscreen_app_active", return_value=False) as fs_mock,
+            patch.object(ui, "set_window_topmost", return_value=True) as top_mock,
+        ):
+            c = self.controller()
+            self.assertTrue(c.widget._fullscreen_timer.isActive())
+            self.assertFalse(c.widget._fullscreen_suppressed)
+
+            # Entering fullscreen drops topmost and sends widget behind the fullscreen app
+            fs_mock.return_value = True
+            c.widget._check_fullscreen_topmost()
+            self.assertTrue(c.widget._fullscreen_suppressed)
+            top_mock.assert_called_with(c.widget, False, send_to_back=True)
+
+            # Repeated ticks while still fullscreen do not spam SetWindowPos
+            top_mock.reset_mock()
+            c.widget._check_fullscreen_topmost()
+            top_mock.assert_not_called()
+
+            # Exiting fullscreen smoothly restores always-on-top
+            fs_mock.return_value = False
+            c.widget._check_fullscreen_topmost()
+            self.assertFalse(c.widget._fullscreen_suppressed)
+            top_mock.assert_called_once_with(c.widget, True)
+
+            # Turning off always_on_top stops the fullscreen watch timer
+            c.cfg.always_on_top = False
+            c.widget.apply_window_flags()
+            self.assertFalse(c.widget._fullscreen_timer.isActive())
+            self.assertFalse(c.widget._fullscreen_suppressed)
+
+        # Low/reset desktop toasts also avoid forcing WindowStaysOnTopHint over fullscreen apps
+        with patch.object(widgets, "is_fullscreen_app_active", return_value=True):
+            card = widgets.QuotaToastCard("低额度", "低于 20%", kind="low", host_widget=c.widget)
+            self.assertFalse(card._topmost_enabled)
+            self.assertFalse(bool(card.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+            card.deleteLater()
 
     def test_animation_cleanup_and_close(self):
         c = self.controller()

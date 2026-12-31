@@ -99,8 +99,10 @@ from widgets import (
     frame_interval_ms,
     is_bucket_5h,
     is_bucket_weekly,
+    is_fullscreen_app_active,
     make_tray_icon,
     new_animation,
+    set_window_topmost,
     short_window_label,
 )
 
@@ -393,9 +395,35 @@ class QuotaFloatingWidget(QWidget):
         self._wave_timer_hi_res = False
         self._last_wave_t = time.perf_counter()
 
+        self._fullscreen_suppressed = False
+        self._fullscreen_timer = QTimer(self)
+        self._fullscreen_timer.timeout.connect(self._check_fullscreen_topmost)
+
         self.apply_window_flags()
         self.rebuild(force=True)
         self._restore_position()
+
+    def _sync_fullscreen_guard(self) -> None:
+        if os.name == "nt" and self._cfg.always_on_top and self.isVisible():
+            if not self._fullscreen_timer.isActive():
+                self._fullscreen_timer.start(400)
+        else:
+            if self._fullscreen_timer.isActive():
+                self._fullscreen_timer.stop()
+            self._fullscreen_suppressed = False
+
+    def _check_fullscreen_topmost(self) -> None:
+        if not self._cfg.always_on_top or not self.isVisible() or self._vis_hiding:
+            self._fullscreen_suppressed = False
+            return
+        fs_active = is_fullscreen_app_active(self)
+        if fs_active and not self._fullscreen_suppressed:
+            self._fullscreen_suppressed = True
+            self._rail_tooltip.hide()
+            set_window_topmost(self, False, send_to_back=True)
+        elif not fs_active and self._fullscreen_suppressed:
+            self._fullscreen_suppressed = False
+            set_window_topmost(self, True)
 
     def _sync_wave_timer(self) -> None:
         need = self._refreshing or self._cfg.show_wave_footer
@@ -418,6 +446,8 @@ class QuotaFloatingWidget(QWidget):
         super().showEvent(event)
         disable_dwm_frame_and_corners(self)
         self._sync_wave_timer()
+        self._sync_fullscreen_guard()
+        self._check_fullscreen_topmost()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._rail_tooltip.hide()
@@ -426,6 +456,9 @@ class QuotaFloatingWidget(QWidget):
         if self._wave_timer_hi_res:
             self._wave_timer_hi_res = False
             _WIN_TIMER_SCOPE.release()
+        if self._fullscreen_timer.isActive():
+            self._fullscreen_timer.stop()
+        self._fullscreen_suppressed = False
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
@@ -464,6 +497,7 @@ class QuotaFloatingWidget(QWidget):
         self.update(0, max(0, wave_top), self.width(), self.height() - max(0, wave_top))
 
     def apply_window_flags(self) -> None:
+        self._fullscreen_suppressed = False
         flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.NoDropShadowWindowHint
@@ -479,6 +513,8 @@ class QuotaFloatingWidget(QWidget):
         if was_visible:
             self.show()
             disable_dwm_frame_and_corners(self)
+        self._sync_fullscreen_guard()
+        self._check_fullscreen_topmost()
         self.update()
 
     def _restore_position(self) -> None:
@@ -1410,6 +1446,7 @@ class QuotaMonitorController(QObject):
         self._toasts = QuotaToastManager(
             opacity_getter=lambda: self.cfg.opacity,
             screen_getter=lambda: self.widget.screen(),
+            host_widget=self.widget,
             parent=self,
         )
         self.widget.refresh_requested.connect(lambda: self.refresh_now(manual=True))

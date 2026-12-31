@@ -164,6 +164,177 @@ def disable_dwm_frame_and_corners(widget: QWidget) -> None:
         pass
 
 
+_IGNORED_FULLSCREEN_CLASSES = frozenset(
+    {
+        "progman",
+        "workerw",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "notifyiconoverflowwindow",
+        "dv2controlhost",
+        "topmostproxywindow",
+        "foregroundstaging",
+    }
+)
+
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    _win_user32 = ctypes.windll.user32
+    _win_user32.GetForegroundWindow.restype = wintypes.HWND
+    _win_user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _win_user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _win_user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    _win_user32.GetMonitorInfoW.restype = wintypes.BOOL
+    _win_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _win_user32.GetWindowRect.restype = wintypes.BOOL
+    _win_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _win_user32.IsWindowVisible.restype = wintypes.BOOL
+    _win_user32.IsIconic.argtypes = [wintypes.HWND]
+    _win_user32.IsIconic.restype = wintypes.BOOL
+    _win_user32.IsZoomed.argtypes = [wintypes.HWND]
+    _win_user32.IsZoomed.restype = wintypes.BOOL
+    _win_user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _win_user32.GetWindowLongW.restype = wintypes.LONG
+    _win_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _win_user32.GetClassNameW.restype = ctypes.c_int
+    _win_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _win_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _win_user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _win_user32.SetWindowPos.restype = wintypes.BOOL
+
+
+def _get_visible_window_rect(hwnd: int):
+    rect = wintypes.RECT()
+    try:
+        # DWMWA_EXTENDED_FRAME_BOUNDS (9) excludes invisible 8px Windows 10/11 resize borders.
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(9),
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return rect
+    except Exception:
+        pass
+    if _win_user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return rect
+    return None
+
+
+def is_fullscreen_app_active(widget: Optional[QWidget] = None) -> bool:
+    """Return True when another app is running fullscreen on the same monitor as *widget*."""
+    if os.name != "nt":
+        return False
+    try:
+        fg = _win_user32.GetForegroundWindow()
+        if not fg:
+            return False
+        if not _win_user32.IsWindowVisible(fg) or _win_user32.IsIconic(fg):
+            return False
+        pid = wintypes.DWORD(0)
+        _win_user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return False
+
+        cls_buf = ctypes.create_unicode_buffer(128)
+        n = _win_user32.GetClassNameW(fg, cls_buf, 128)
+        cls_name = cls_buf.value.strip().lower() if n > 0 else ""
+        if cls_name in _IGNORED_FULLSCREEN_CLASSES:
+            return False
+
+        fg_mon = _win_user32.MonitorFromWindow(fg, 2)  # MONITOR_DEFAULTTONEAREST
+        if not fg_mon:
+            return False
+        if widget is not None and widget.isVisible():
+            w_hwnd = int(widget.winId())
+            if w_hwnd:
+                w_mon = _win_user32.MonitorFromWindow(w_hwnd, 2)
+                if w_mon and w_mon != fg_mon:
+                    return False
+
+        # 1. Official Windows Shell notification state (D3D fullscreen / presentation / fullscreen app)
+        try:
+            qstate = ctypes.c_int(0)
+            if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(qstate)) == 0:
+                if qstate.value in (2, 3, 4):  # QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+                    return True
+        except Exception:
+            pass
+
+        # 2. Visible window bounds vs full physical monitor rect (Chrome/Edge F11, web video, borderless games)
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not _win_user32.GetMonitorInfoW(fg_mon, ctypes.byref(mi)):
+            return False
+        rect = _get_visible_window_rect(fg)
+        if rect is None:
+            return False
+
+        mon = mi.rcMonitor
+        work = mi.rcWork
+        covers_monitor = (
+            rect.left <= mon.left + 2
+            and rect.top <= mon.top + 2
+            and rect.right >= mon.right - 2
+            and rect.bottom >= mon.bottom - 2
+        )
+        if not covers_monitor:
+            return False
+
+        # When taskbar is auto-hidden (rcWork == rcMonitor), exclude normal maximized windows with standard caption.
+        work_equals_monitor = (
+            abs(work.left - mon.left) <= 2
+            and abs(work.top - mon.top) <= 2
+            and abs(work.right - mon.right) <= 2
+            and abs(work.bottom - mon.bottom) <= 2
+        )
+        if work_equals_monitor:
+            style = _win_user32.GetWindowLongW(fg, -16)  # GWL_STYLE
+            if _win_user32.IsZoomed(fg) and (style & 0x00C00000) == 0x00C00000:  # WS_CAPTION
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def set_window_topmost(widget: QWidget, topmost: bool, send_to_back: bool = False) -> bool:
+    """Update Win32 topmost Z-order in place without recreating HWND or stealing focus."""
+    if os.name != "nt" or not widget.isVisible():
+        return False
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        if topmost:
+            return bool(_win_user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0, flags))
+        ok = bool(_win_user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-2), 0, 0, 0, 0, flags))
+        if send_to_back:
+            _win_user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(1), 0, 0, 0, 0, flags)
+        return ok
+    except Exception:
+        return False
+
+
 def lerp_color(a: QColor, b: QColor, t: float) -> QColor:
     t = max(0.0, min(1.0, t))
     return QColor(
@@ -2484,6 +2655,7 @@ class QuotaToastCard(QWidget):
         fraction: Optional[float] = None,
         opacity: float = 0.94,
         duration_ms: int = 5500,
+        host_widget: Optional[QWidget] = None,
     ) -> None:
         super().__init__(None)
         self._title = title
@@ -2508,13 +2680,16 @@ class QuotaToastCard(QWidget):
         self._progress_anim: Optional[HighRefreshAnimation] = None
         self._progress_started_at = 0.0
 
-        self.setWindowFlags(
+        self._topmost_enabled = not (kind in ("low", "reset") and is_fullscreen_app_active(host_widget))
+        flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.NoDropShadowWindowHint
             | Qt.WindowType.Tool
-            | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
+        if self._topmost_enabled:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -2525,6 +2700,8 @@ class QuotaToastCard(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         disable_dwm_frame_and_corners(self)
+        if not self._topmost_enabled:
+            set_window_topmost(self, False, send_to_back=True)
 
     def _apply_pos(self) -> None:
         self.move(int(round(self._target_pos.x() + self._enter_dx)), int(round(self._cur_y)))
@@ -2815,10 +2992,11 @@ class QuotaToastManager(QObject):
     GAP = 8
     MARGIN = 14
 
-    def __init__(self, opacity_getter, screen_getter=None, parent: Optional[QObject] = None) -> None:
+    def __init__(self, opacity_getter, screen_getter=None, host_widget: Optional[QWidget] = None, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._opacity_getter = opacity_getter
         self._screen_getter = screen_getter
+        self._host_widget = host_widget
         self._cards: list[QuotaToastCard] = []
 
     def _resolve_avail(self) -> QRect:
@@ -2856,6 +3034,7 @@ class QuotaToastManager(QObject):
             fraction=fraction,
             opacity=float(self._opacity_getter()),
             duration_ms=duration_ms,
+            host_widget=self._host_widget,
         )
         card.dismissed.connect(self._on_card_dismissed)
         self._cards.append(card)
