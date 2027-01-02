@@ -43,7 +43,12 @@ class RegressionTests(unittest.TestCase):
         self.startup = self.root / "QuotaMonitor.vbs"
         self.patched(config, "startup_shortcut_path", lambda: self.startup)
         self.agy, self.page, self.custom = _make_sample_snaps()
-        self.cfg = config.AppConfig(display_mode="floating", show_wave_footer=False, show_codex=False)
+        self.cfg = config.AppConfig(
+            display_mode="floating",
+            show_wave_footer=False,
+            show_codex=False,
+            show_gemini_app=True,
+        )
         self.patched(ui, "fetch_antigravity_usage", Mock(return_value=self.agy))
         self.patched(ui, "load_cached_gemini_app", lambda: None)
         self.bridge = Mock()
@@ -890,12 +895,13 @@ class RegressionTests(unittest.TestCase):
         self.assertFalse(c._silent_launch_in_flight)
         self.assertEqual(c._silent_launch_fail_streak, 0)
 
-        # 3. When extension IS connected and sends sync ack, desktop does NOT launch another browser window
+        # 3. When extension IS connected, manual refresh NEVER spawns a redundant Chrome process (zero flash)
         self.silent_launch.reset_mock()
         c._last_silent_launch_at = 0.0
         self.bridge.has_connected_extension.return_value = True
-        self.bridge.has_sync_ack_for.return_value = True
+        self.bridge.has_sync_ack_for.return_value = False
         c.refresh_now(manual=True)
+        self.assertFalse(c._silent_sync_timer.isActive())
         c._maybe_launch_silent_app_sync()
         self.silent_launch.assert_not_called()
 
@@ -934,7 +940,7 @@ class RegressionTests(unittest.TestCase):
         _pump(350)
         self.silent_launch.assert_called_once_with("chrome")
 
-        # 6. Long-idle periodic auto-refresh: when Chrome is closed and interval elapsed, auto-refreshes silently
+        # 6. Zero-popup policy: periodic auto-refresh NEVER cold-launches a Chrome window when Chrome is closed
         self.silent_launch.reset_mock()
         c._silent_launch_in_flight = False
         c._last_silent_launch_at = 0.0
@@ -943,9 +949,9 @@ class RegressionTests(unittest.TestCase):
         self.browser_running.return_value = False
         c.refresh_now(manual=False)
         _pump(700)
-        self.silent_launch.assert_called_once_with("chrome")
+        self.silent_launch.assert_not_called()
 
-        # 7. Zero-flash guard: when Chrome IS already running, periodic auto-refresh NEVER spawns ProcessSingleton Popen
+        # 7. Zero-flash guard: when Chrome IS already running, periodic auto-refresh also NEVER spawns Popen
         self.silent_launch.reset_mock()
         c._silent_launch_in_flight = False
         c._last_silent_launch_at = 0.0
@@ -1105,6 +1111,103 @@ class RegressionTests(unittest.TestCase):
             self.assertFalse(card._topmost_enabled)
             self.assertFalse(bool(card.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
             card.deleteLater()
+
+    def test_default_gemini_app_off_and_optional_antigravity(self):
+        # 1. Fresh AppConfig defaults: Gemini App is OFF (experimental), Antigravity is ON
+        fresh = config.AppConfig()
+        self.assertFalse(fresh.show_gemini_app)
+        self.assertTrue(fresh.show_antigravity)
+
+        # 2. Disabling Antigravity sanitizes tray_metric cleanly to another enabled provider
+        c_codex_only = config.AppConfig(
+            show_antigravity=False, show_codex=True, show_gemini_app=False, tray_metric="gemini_5h"
+        ).sanitize()
+        self.assertEqual(c_codex_only.tray_metric, "codex_min")
+        self.assertEqual(
+            ui.pick_primary_percent(self.agy, self.page, c_codex_only.tray_metric, c_codex_only, self.codex(30, 10)),
+            70,
+        )
+        self.assertNotIn("Antigravity", ui.build_tooltip(self.agy, self.page, None, c_codex_only, self.codex(30, 10)))
+
+        c_app_only = config.AppConfig(
+            show_antigravity=False, show_codex=False, show_gemini_app=True, tray_metric="gemini_min"
+        ).sanitize()
+        self.assertEqual(c_app_only.tray_metric, "gapp_min")
+        self.assertEqual(ui.pick_primary_percent(self.agy, self.page, "gapp_min", c_app_only), 77)
+
+        c_none = config.AppConfig(
+            show_antigravity=False, show_codex=False, show_gemini_app=False, tray_metric="gemini_min"
+        ).sanitize()
+        self.assertIsNone(ui.pick_primary_percent(self.agy, self.page, "gemini_min", c_none, self.codex()))
+
+        # 3. Expanded & rail UI without Antigravity keeps Refresh button accessible and skips AGY fetch/alerts
+        self.cfg = config.AppConfig(
+            display_mode="floating",
+            show_wave_footer=False,
+            show_antigravity=False,
+            show_gemini_app=False,
+            show_codex=True,
+        )
+        agy_fetch = self.patched(ui, "fetch_antigravity_usage", Mock(return_value=self.agy))
+        c = self.controller()
+        with patch.object(c._codex_query, "start") as codex_start:
+            c.refresh_now(manual=True)
+            _pump(80)
+            agy_fetch.assert_not_called()
+            codex_start.assert_called_once()
+        c._on_codex_done(self.codex(25, 10))
+        self.assertIsNotNone(c.widget._refresh_btn)
+        self.assertFalse(any(k[0] == "gemini" for k in c.widget._ring_rows))
+        self.assertTrue(any(k[0] == "codex" for k in c.widget._ring_rows))
+        self.assertNotIn("Antigravity", c.widget._refresh_btn.toolTip())
+        self.assertFalse(c._open_app_action.isVisible())
+
+        # Alerts ignore Antigravity when show_antigravity is False
+        with patch.object(c._toasts, "show_toast") as toast:
+            c._check_low_quota_alerts(self.agy)
+            toast.assert_not_called()
+
+        # Rail mode with only Codex has NO leading divider before the first rail item
+        c.cfg.collapsed = True
+        c._sync_ui()
+        self.assertFalse(c.widget._rail_items)
+        self.assertTrue(c.widget._rail_codex_items)
+        self.assertNotIsInstance(c.widget._content_lay.itemAt(0).widget(), widgets.HairlineDivider)
+
+        # 4. Gemini App as topmost section (AGY off, App on) still mounts Refresh button cleanly
+        c.cfg.collapsed = False
+        c.cfg.show_gemini_app = True
+        c.cfg.show_codex = False
+        c._app_snapshot = self.page
+        c._sync_ui()
+        self.assertIsNotNone(c.widget._refresh_btn)
+        self.assertTrue(any(k[0] == "gemini_app" for k in c.widget._ring_rows))
+
+        # 5. All 3 providers disabled: still renders Refresh button, Settings shortcut, and rail icon
+        c.cfg.show_gemini_app = False
+        c._sync_ui()
+        self.assertIsNotNone(c.widget._refresh_btn)
+        self.assertIn("已关闭所有额度显示", c._menu_status_action.text())
+        c.cfg.collapsed = True
+        c._sync_ui()
+        self.assertEqual(c.widget._content_lay.count(), 1)
+
+        # 6. SettingsDialog toggles AGY cleanly, marks Gemini App experimental, and saves show_antigravity
+        dlg = SettingsDialog(config.AppConfig(show_antigravity=True, show_codex=True, show_gemini_app=False))
+        self.addCleanup(dlg.deleteLater)
+        self.addCleanup(dlg.close)
+        self.assertTrue(dlg.agy_sw.isChecked())
+        self.assertFalse(dlg.gapp_sw.isChecked())
+        self.assertIn("实验性", dlg.gapp_sw.toolTip())
+        dlg.agy_sw.setChecked(False)
+        self.assertFalse(dlg.rail_agy_seg.isEnabled())
+        self.assertFalse(dlg.prec_sw.isEnabled())
+        self.assertEqual(dlg.metric_combo.currentData(), "codex_min")
+        dlg._on_save()
+        saved = config.load_config()
+        self.assertFalse(saved.show_antigravity)
+        self.assertFalse(saved.show_gemini_app)
+        self.assertEqual(saved.tray_metric, "codex_min")
 
     def test_animation_cleanup_and_close(self):
         c = self.controller()

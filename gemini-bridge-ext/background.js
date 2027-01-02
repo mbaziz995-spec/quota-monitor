@@ -1,18 +1,17 @@
 // Sends only locally parsed visible progress data from content.js to 127.0.0.1:18765.
 // Uses continuous /events long-poll + 30s alarm fallback so both manual Refresh and periodic
-// auto-refresh sync Gemini App silently without popups:
-//   1. If an open /usage tab exists, silently reloads it to fetch fresh quota and pushes locally.
-//   2. If no /usage tab exists:
-//      - When a normal tabbed Chrome window exists (e.g., Gemini web home is open), creates an
-//        inactive background tab (active: false) inside that window and closes ONLY that /usage tab.
-//      - When no normal Chrome window exists (e.g., only Gemini PWA App is open or Chrome has 0 windows),
-//        opens a minimized normal window (focused: false, state: "minimized") and closes ONLY that /usage tab.
-//   3. Tracks #qm_auto_sync=1 (silent) and #qm_close_on_sync=1 (visible open) tabs and closes ONLY
-//      that /usage tab once quota is successfully pushed (never closes Gemini home or Gemini App).
+// auto-refresh sync Gemini App silently without unexpected popups:
+//   1. If an existing inactive /usage tab exists, silently reloads it to fetch fresh quota.
+//   2. If a normal tabbed Chrome window exists (even minimized in the taskbar), creates an
+//      inactive background tab (active: false) inside that window and closes ONLY that /usage tab.
+//   3. If NO normal Chrome window exists (e.g. only Gemini PWA App is open or all Chrome windows
+//      are closed):
+//      - Periodic auto-refresh NEVER creates a new window (zero popups / zero flashes).
+//      - Manual Refresh opens a temporary minimized window and closes ONLY that /usage tab.
 const BASE = "http://127.0.0.1:18765";
 const AUTO_SYNC_URL = "https://gemini.google.com/usage#qm_auto_sync=1";
 const ALARM_NAME = "quota-monitor-health-poll";
-const EXT_VERSION = chrome.runtime?.getManifest?.()?.version || "1.1.1";
+const EXT_VERSION = chrome.runtime?.getManifest?.()?.version || "1.1.3";
 const BROWSER_NAME = /\bEdg\//i.test(globalThis.navigator?.userAgent || "") ? "edge" : "chrome";
 
 let silentSyncInFlight = false;
@@ -239,15 +238,20 @@ async function findNormalBrowserWindow() {
   }
 }
 
-async function syncViaSilentBackgroundTab() {
+async function syncViaSilentBackgroundTab(isManual = false) {
   let tabId = null;
   let createdWindowId = null;
   try {
+    const normalWin = await findNormalBrowserWindow();
+    if (!normalWin && !isManual) {
+      // Zero-popup policy: never create a brand-new Chrome window during automatic periodic refresh
+      // (creating a top-level Chrome window from 0 normal windows always flashes/pops up on Windows 11).
+      return "no_normal_window";
+    }
     creatingSilentTab = true;
     try {
-      const normalWin = await findNormalBrowserWindow();
       if (normalWin && normalWin.id != null) {
-        // Silent inactive background tab inside existing normal Chrome window (leaves Gemini home/tabs untouched).
+        // Silent inactive background tab inside existing normal Chrome window (even if minimized).
         const created = await chrome.tabs.create({
           windowId: normalWin.id,
           url: AUTO_SYNC_URL,
@@ -255,8 +259,7 @@ async function syncViaSilentBackgroundTab() {
         });
         tabId = created?.id ?? null;
       } else if (chrome.windows?.create) {
-        // No normal Chrome window exists (e.g., only Gemini PWA App is open or 0 windows):
-        // launch a minimized normal window (NEVER a foreground popup!) and close ONLY it after sync.
+        // Manual refresh only when 0 normal Chrome windows exist: open temporary window and auto-close.
         const win = await chrome.windows.create({
           url: AUTO_SYNC_URL,
           type: "normal",
@@ -325,15 +328,21 @@ async function runSilentSync(isManual) {
   if (!isManual) lastPeriodicTabSyncAt = Date.now();
   sendSyncAck();
   let synced = false;
+  let skippedNoWindow = false;
   try {
     // First try reloading & reading an existing inactive /usage tab; otherwise open & close a silent tab.
     synced = await syncViaExistingUsageTabs(true, isManual);
     if (!synced) {
-      synced = await syncViaSilentBackgroundTab();
+      const tabResult = await syncViaSilentBackgroundTab(isManual);
+      if (tabResult === "no_normal_window") {
+        skippedNoWindow = true;
+      } else {
+        synced = Boolean(tabResult);
+      }
     }
     if (synced) {
       periodicFailStreak = 0;
-    } else if (!isManual) {
+    } else if (!isManual && !skippedNoWindow) {
       periodicFailStreak += 1;
     }
   } finally {
@@ -473,6 +482,14 @@ chrome.tabs?.onRemoved?.addListener((tabId) => {
   const entry = autoSyncTabs.get(tabId);
   if (entry?.timer) clearTimeout(entry.timer);
   autoSyncTabs.delete(tabId);
+});
+
+chrome.windows?.onCreated?.addListener((win) => {
+  if (win?.type === "normal") {
+    // Catch up silently in a background tab as soon as the user opens a normal Chrome window.
+    lastPeriodicTabSyncAt = 0;
+    setTimeout(() => fetchBridgeHealth(), 800);
+  }
 });
 
 async function initExtension() {

@@ -372,7 +372,13 @@ def test_ui_and_animations() -> None:
     w.hide()
 
     # 9) SettingsDialog: custom interval & threshold preserved, drawer fits 1080p@125%, chips & combo keyboard work
-    cfg_s = AppConfig(refresh_interval_sec=45, notify_threshold=15, opacity=0.82, show_wave_footer=True)
+    cfg_s = AppConfig(
+        refresh_interval_sec=45,
+        notify_threshold=15,
+        opacity=0.82,
+        show_wave_footer=True,
+        show_gemini_app=True,
+    )
     dlg = SettingsDialog(cfg_s)
     dlg.move(300, 100)
     dlg.show()

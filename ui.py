@@ -163,7 +163,8 @@ def pick_primary_percent(
         return min((b.percent for g in codex_snap.groups for b in g.buckets
                     if period == "min" or b.window == period), default=None)
     gemini_app_snap = _app_view(gemini_app_snap, cfg=cfg)
-    gemini_groups = filter_gemini_groups(snapshot)
+    agy_enabled = cfg is None or cfg.show_antigravity
+    gemini_groups = filter_gemini_groups(snapshot) if agy_enabled else []
     gemini_usable = bool(gemini_groups and snapshot and snapshot.status in ("ok", "cached"))
     gemini_buckets = [b for g in gemini_groups for b in g.buckets] if gemini_usable else []
 
@@ -193,6 +194,10 @@ def pick_primary_percent(
     app_buckets = _visible_app_buckets()
     if app_buckets:
         return min(b.percent for b in app_buckets)
+    if not agy_enabled and cfg is not None and cfg.show_codex and codex_snap and codex_snap.status in ("ok", "cached"):
+        codex_buckets = [b for g in codex_snap.groups for b in g.buckets]
+        if codex_buckets:
+            return min(b.percent for b in codex_buckets)
     return None
 
 
@@ -204,14 +209,15 @@ def build_tooltip(
     codex_snap: Optional[ProviderSnapshot] = None,
 ) -> str:
     lines: list[str] = ["额度监控"]
-    gem_groups = filter_gemini_groups(agy_snap)
-    if gem_groups:
-        prec = bool(cfg and cfg.agy_decimal_precision)
-        parts = [f"{short_window_label(b)}:{format_percent_text(b.percent, prec)}%" for b in gem_groups[0].buckets[:2]]
-        suffix = "" if agy_snap.status == "ok" else "（上次数据）"
-        lines.append("Antigravity " + " ".join(parts) + suffix)
-    elif agy_snap and agy_snap.message:
-        lines.append("Antigravity " + agy_snap.message[:26])
+    if cfg is None or cfg.show_antigravity:
+        gem_groups = filter_gemini_groups(agy_snap)
+        if gem_groups:
+            prec = bool(cfg and cfg.agy_decimal_precision)
+            parts = [f"{short_window_label(b)}:{format_percent_text(b.percent, prec)}%" for b in gem_groups[0].buckets[:2]]
+            suffix = "" if agy_snap.status == "ok" else "（上次数据）"
+            lines.append("Antigravity " + " ".join(parts) + suffix)
+        elif agy_snap and agy_snap.message:
+            lines.append("Antigravity " + agy_snap.message[:26])
 
     if cfg is None or cfg.show_gemini_app:
         app_snap = _app_view(app_snap, cfg=cfg)
@@ -280,12 +286,14 @@ class FetchWorker(QThread):
         custom_label: str,
         check_gemini: bool,
         parent: Optional[QObject] = None,
+        fetch_agy: bool = True,
     ) -> None:
         super().__init__(parent)
         self._agy_override = agy_override
         self._custom_cmd = custom_cmd
         self._custom_label = custom_label
         self._check_gemini = check_gemini
+        self._fetch_agy = fetch_agy
         self.query_version = 0
         self._cancelled = False
         self._procs: list = []
@@ -301,11 +309,13 @@ class FetchWorker(QThread):
     def run(self) -> None:
         if self._cancelled:
             return
-        agy_snap = fetch_antigravity_usage(
-            self._agy_override,
-            proc_holder=self._procs,
-            cancel_check=lambda: self._cancelled,
-        )
+        agy_snap = None
+        if self._fetch_agy:
+            agy_snap = fetch_antigravity_usage(
+                self._agy_override,
+                proc_holder=self._procs,
+                cancel_check=lambda: self._cancelled,
+            )
         if self._cancelled:
             return
         custom_snap = None
@@ -833,12 +843,13 @@ class QuotaFloatingWidget(QWidget):
 
     def _build_refresh_tooltip(self) -> str:
         lines: list[str] = ["点击同步刷新（右键更多选项）"]
-        if self._snapshot and self._snapshot.fetched_at and (self._snapshot.groups or self._snapshot.status == "summary"):
-            lines.append(f"Antigravity 最近成功：{_time_label(self._snapshot.fetched_at)}")
-            if self._snapshot.status not in ("ok", "summary", "init", "") and self._snapshot.message:
-                lines.append(f"Antigravity 显示上次数据：{self._snapshot.message[:60]}")
-        elif self._snapshot and self._snapshot.status not in ("ok", "summary", "init", "") and self._snapshot.message:
-            lines.append(f"Antigravity 异常：{self._snapshot.message[:60]}")
+        if self._cfg.show_antigravity:
+            if self._snapshot and self._snapshot.fetched_at and (self._snapshot.groups or self._snapshot.status == "summary"):
+                lines.append(f"Antigravity 最近成功：{_time_label(self._snapshot.fetched_at)}")
+                if self._snapshot.status not in ("ok", "summary", "init", "") and self._snapshot.message:
+                    lines.append(f"Antigravity 显示上次数据：{self._snapshot.message[:60]}")
+            elif self._snapshot and self._snapshot.status not in ("ok", "summary", "init", "") and self._snapshot.message:
+                lines.append(f"Antigravity 异常：{self._snapshot.message[:60]}")
         if self._cfg.show_gemini_app:
             if self._app_snapshot and self._app_snapshot.fetched_at:
                 lines.append(f"Gemini App 页面采集：{_time_label(self._app_snapshot.fetched_at)}")
@@ -863,7 +874,7 @@ class QuotaFloatingWidget(QWidget):
 
     def _row_specs(self, source: str):
         if source == "gemini":
-            groups = filter_gemini_groups(self._snapshot)
+            groups = filter_gemini_groups(self._snapshot) if self._cfg.show_antigravity else []
         elif source == "gemini_app":
             groups = self._app_snapshot.groups if self._app_snapshot and self._cfg.show_gemini_app else []
         elif source == "codex":
@@ -902,13 +913,13 @@ class QuotaFloatingWidget(QWidget):
         custom = self._custom_snapshot
         cli = self._gemini_status
         return (
-            cfg.collapsed, cfg.show_wave_footer, cfg.rail_agy_metric, cfg.rail_gapp_metric,
+            cfg.collapsed, cfg.show_wave_footer, cfg.show_antigravity, cfg.rail_agy_metric, cfg.rail_gapp_metric,
             cfg.agy_decimal_precision, cfg.show_gemini_app, cfg.show_gapp_5h, cfg.show_gapp_weekly,
             cfg.show_gapp_reset, cfg.show_gemini_panel,
             cfg.show_codex, cfg.rail_codex_metric,
             self._codex_snapshot.message if cfg.show_codex and self._codex_snapshot and not self._codex_snapshot.groups else "",
             (cli.installed, cli.version) if cfg.show_gemini_panel and cli else None,
-            (agy.status, agy.message, agy.summary_text) if agy and not filter_gemini_groups(agy) else None,
+            (agy.status, agy.message, agy.summary_text) if cfg.show_antigravity and agy and not filter_gemini_groups(agy) else None,
             (custom.status, custom.message, custom.summary_text) if custom else None,
             _app_notice(self._app_snapshot, cfg) if cfg.show_gemini_app else None,
             tuple((key, title) for source in ROW_SOURCES
@@ -1120,25 +1131,41 @@ class QuotaFloatingWidget(QWidget):
 
     def _sync_rail(self, create: bool) -> None:
         cfg = self._cfg
-        groups = filter_gemini_groups(self._snapshot)
-        self._rail_section("gemini", "Antigravity", self._rail_items, self._snapshot,
-                           groups[0].buckets if groups else [], cfg.rail_agy_metric, create)
+        rendered_any = False
+        if cfg.show_antigravity:
+            groups = filter_gemini_groups(self._snapshot)
+            self._rail_section("gemini", "Antigravity", self._rail_items, self._snapshot,
+                               groups[0].buckets if groups else [], cfg.rail_agy_metric, create,
+                               add_divider=False)
+            rendered_any = True
         if cfg.show_gemini_app and (cfg.show_gapp_5h or cfg.show_gapp_weekly):
             app = self._app_snapshot
             buckets = _filter_app_buckets(app.groups[0].buckets, cfg) if app and app.groups else []
             self._rail_section("gemini_app", "Gemini App", self._rail_app_items, app,
-                               buckets, cfg.rail_gapp_metric, create)
+                               buckets, cfg.rail_gapp_metric, create, add_divider=rendered_any)
+            rendered_any = True
         if cfg.show_codex:
             codex = self._codex_snapshot
             buckets = codex.groups[0].buckets if codex and codex.groups else []
             self._rail_section("codex", "Codex", self._rail_codex_items, codex,
-                               buckets, cfg.rail_codex_metric, create)
+                               buckets, cfg.rail_codex_metric, create, add_divider=rendered_any)
+            rendered_any = True
+        if not rendered_any and create:
+            item = RailItemWidget(
+                self._rail_tooltip,
+                "额度监控",
+                "已关闭所有额度显示 · 点击打开设置",
+                icon_kind="settings",
+                clickable=True,
+            )
+            item.clicked.connect(self.settings_requested.emit)
+            self._content_lay.addWidget(item, 0, Qt.AlignmentFlag.AlignCenter)
 
     def _rail_section(self, source: str, name: str, items: dict[str, RailItemWidget],
                       snap: Optional[ProviderSnapshot], buckets: list[QuotaBucket],
-                      mode: str, create: bool) -> None:
+                      mode: str, create: bool, add_divider: bool = False) -> None:
         is_app = source == "gemini_app"
-        if create and source != "gemini":
+        if create and add_divider:
             self._content_lay.addWidget(HairlineDivider())
         if not buckets:
             if create:
@@ -1207,80 +1234,90 @@ class QuotaFloatingWidget(QWidget):
             items[bucket.bucket_id] = item
             self._last_fracs[key] = bucket.remaining_fraction
 
+    def _create_refresh_button(self) -> VectorIconButton:
+        btn = VectorIconButton("refresh", self._build_refresh_tooltip(), size=22)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        btn.customContextMenuRequested.connect(
+            lambda pos: self._show_refresh_context_menu(btn.mapToGlobal(pos))
+        )
+        btn.clicked.connect(self.refresh_requested.emit)
+        self._refresh_btn = btn
+        return btn
+
+    def _make_top_header_with_refresh(self, left_widget: QWidget) -> QWidget:
+        hdr = QWidget()
+        hdr.setFixedHeight(24)
+        h_lay = QHBoxLayout(hdr)
+        h_lay.setContentsMargins(0, 0, 2, 0)
+        h_lay.setSpacing(4)
+        h_lay.addWidget(left_widget, 1)
+        h_lay.addWidget(self._create_refresh_button(), 0, Qt.AlignmentFlag.AlignVCenter)
+        return hdr
+
     def _rebuild_expanded(self) -> None:
         bot_pad = (WAVE_FOOTER_H + 6) if self._cfg.show_wave_footer else 10
         self._outer.setContentsMargins(SHADOW_PAD + 11, SHADOW_PAD + 11, SHADOW_PAD + 11, SHADOW_PAD + bot_pad)
         self._content_lay.setSpacing(2)
         self.setToolTip("")
 
-        # Section 1 header: 'Antigravity · Gemini' aligned on the exact same row as Refresh icon (right-click Refresh for menu)
-        hdr1 = QWidget()
-        hdr1.setFixedHeight(24)
-        h_lay = QHBoxLayout(hdr1)
-        h_lay.setContentsMargins(0, 0, 2, 0)
-        h_lay.setSpacing(4)
-        h_lay.addWidget(
-            CrispTextLabel("Antigravity · Gemini", pixel_size=12, color="#7D8796", height=24, left_pad=9),
-            1,
-        )
+        first_section = True
 
-        self._refresh_btn = VectorIconButton("refresh", self._build_refresh_tooltip(), size=22)
-        self._refresh_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._refresh_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._refresh_btn.customContextMenuRequested.connect(
-            lambda pos: self._show_refresh_context_menu(self._refresh_btn.mapToGlobal(pos))
-        )
-        self._refresh_btn.clicked.connect(self.refresh_requested.emit)
-        h_lay.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._content_lay.addWidget(hdr1)
-
-        snap = self._snapshot
-        st = snap.status if snap else "ok"
-        gem_groups = filter_gemini_groups(snap)
-
-        if gem_groups:
-            self._sync_rows("gemini", create=True)
-        elif snap and snap.status == "not_installed":
-            box = QWidget()
-            b_lay = QVBoxLayout(box)
-            b_lay.setContentsMargins(8, 6, 8, 10)
-            b_lay.setSpacing(8)
-            msg = QLabel("未检测到 Antigravity CLI (agy)。安装并登录后自动显示 Gemini 额度。")
-            msg.setWordWrap(True)
-            msg.setStyleSheet("color: #4B5563; font-size: 12px;")
-            b_lay.addWidget(msg)
-            btns = QHBoxLayout()
-            btns.setSpacing(8)
-            cp = GlassButton("复制安装命令", variant="accent", height=30, min_width=102, radius=9.0)
-            cp.clicked.connect(self._copy_install_cmd)
-            btns.addWidget(cp)
-            btns.addStretch()
-            b_lay.addLayout(btns)
-            self._content_lay.addWidget(box)
-        elif snap and snap.status == "summary":
-            lbl = QLabel(snap.summary_text)
-            lbl.setWordWrap(True)
-            lbl.setStyleSheet("color: #374151; font-size: 12px; padding: 6px 8px 10px 8px;")
-            self._content_lay.addWidget(lbl)
-        elif snap:
-            box = QWidget()
-            b_lay = QVBoxLayout(box)
-            b_lay.setContentsMargins(8, 4, 8, 8)
-            b_lay.setSpacing(6)
-            lbl = QLabel(snap.message or "暂时无法获取额度")
-            lbl.setWordWrap(True)
-            lbl.setStyleSheet("color: #C0392B; font-size: 12px;")
-            b_lay.addWidget(lbl)
-            self._content_lay.addWidget(box)
-        else:
+        # Section 1: Antigravity · Gemini (optional via show_antigravity)
+        if self._cfg.show_antigravity:
             self._content_lay.addWidget(
-                CrispTextLabel("正在读取实时额度…", pixel_size=12, color="#7B8492", height=28, left_pad=9)
+                self._make_top_header_with_refresh(
+                    CrispTextLabel("Antigravity · Gemini", pixel_size=12, color="#7D8796", height=24, left_pad=9)
+                )
             )
+            first_section = False
 
-        # Section 2: Gemini App (inline '刷新用量页 ↗' right on the header row; NO bottom sync row!)
+            snap = self._snapshot
+            gem_groups = filter_gemini_groups(snap)
+
+            if gem_groups:
+                self._sync_rows("gemini", create=True)
+            elif snap and snap.status == "not_installed":
+                box = QWidget()
+                b_lay = QVBoxLayout(box)
+                b_lay.setContentsMargins(8, 6, 8, 10)
+                b_lay.setSpacing(8)
+                msg = QLabel("未检测到 Antigravity CLI (agy)。安装并登录后自动显示 Gemini 额度。")
+                msg.setWordWrap(True)
+                msg.setStyleSheet("color: #4B5563; font-size: 12px;")
+                b_lay.addWidget(msg)
+                btns = QHBoxLayout()
+                btns.setSpacing(8)
+                cp = GlassButton("复制安装命令", variant="accent", height=30, min_width=102, radius=9.0)
+                cp.clicked.connect(self._copy_install_cmd)
+                btns.addWidget(cp)
+                btns.addStretch()
+                b_lay.addLayout(btns)
+                self._content_lay.addWidget(box)
+            elif snap and snap.status == "summary":
+                lbl = QLabel(snap.summary_text)
+                lbl.setWordWrap(True)
+                lbl.setStyleSheet("color: #374151; font-size: 12px; padding: 6px 8px 10px 8px;")
+                self._content_lay.addWidget(lbl)
+            elif snap:
+                box = QWidget()
+                b_lay = QVBoxLayout(box)
+                b_lay.setContentsMargins(8, 4, 8, 8)
+                b_lay.setSpacing(6)
+                lbl = QLabel(snap.message or "暂时无法获取额度")
+                lbl.setWordWrap(True)
+                lbl.setStyleSheet("color: #C0392B; font-size: 12px;")
+                b_lay.addWidget(lbl)
+                self._content_lay.addWidget(box)
+            else:
+                self._content_lay.addWidget(
+                    CrispTextLabel("正在读取实时额度…", pixel_size=12, color="#7B8492", height=28, left_pad=9)
+                )
+
+        # Section 2: Gemini App (experimental, disabled by default)
         if self._cfg.show_gemini_app and (self._cfg.show_gapp_5h or self._cfg.show_gapp_weekly):
-            self._content_lay.addWidget(HairlineDivider())
+            if not first_section:
+                self._content_lay.addWidget(HairlineDivider())
             has_app_data = bool(self._app_snapshot and self._app_snapshot.groups)
             gapp_hdr = SectionActionHeader(
                 "Gemini App",
@@ -1293,7 +1330,11 @@ class QuotaFloatingWidget(QWidget):
                 accent=QColor("#7D8796"),
             )
             gapp_hdr.clicked.connect(self.app_action_requested.emit)
-            self._content_lay.addWidget(gapp_hdr)
+            if first_section:
+                self._content_lay.addWidget(self._make_top_header_with_refresh(gapp_hdr))
+                first_section = False
+            else:
+                self._content_lay.addWidget(gapp_hdr)
 
             notice = _app_notice(self._app_snapshot, self._cfg)
             if has_app_data and not notice:
@@ -1316,8 +1357,14 @@ class QuotaFloatingWidget(QWidget):
                 self._content_lay.addWidget(ext_row)
 
         if self._cfg.show_codex:
-            self._content_lay.addWidget(HairlineDivider())
-            self._content_lay.addWidget(CrispTextLabel("Codex", pixel_size=12, color="#7D8796", height=24, left_pad=9))
+            if not first_section:
+                self._content_lay.addWidget(HairlineDivider())
+            codex_lbl = CrispTextLabel("Codex", pixel_size=12, color="#7D8796", height=24, left_pad=9)
+            if first_section:
+                self._content_lay.addWidget(self._make_top_header_with_refresh(codex_lbl))
+                first_section = False
+            else:
+                self._content_lay.addWidget(codex_lbl)
             if self._codex_snapshot and self._codex_snapshot.groups:
                 self._sync_rows("codex", create=True)
             else:
@@ -1326,6 +1373,25 @@ class QuotaFloatingWidget(QWidget):
                 color = "#9A421D" if self._codex_snapshot else "#7B8492"
                 msg.setStyleSheet(f"color: {color}; padding: 3px 8px;")
                 self._content_lay.addWidget(msg)
+
+        if first_section:
+            # All 3 built-in providers disabled: preserve Refresh/Menu header and easy Settings entry
+            self._content_lay.addWidget(
+                self._make_top_header_with_refresh(
+                    CrispTextLabel("额度监控", pixel_size=12, color="#7D8796", height=24, left_pad=9)
+                )
+            )
+            if not self._custom_snapshot and not self._cfg.show_gemini_panel:
+                empty_row = UtilityRow(
+                    "settings",
+                    "已关闭所有额度显示",
+                    "打开设置",
+                    tooltip="点击或右键刷新图标打开设置以启用额度来源",
+                    clickable=True,
+                    accent_color=COL_TEXT_SECONDARY,
+                )
+                empty_row.clicked.connect(self.settings_requested.emit)
+                self._content_lay.addWidget(empty_row)
 
         # Optional custom JSON groups
         if self._custom_snapshot:
@@ -1633,58 +1699,40 @@ class QuotaMonitorController(QObject):
     def _schedule_silent_app_sync(self, req_seq: int, push_seq_before: int, manual: bool) -> None:
         if not self.cfg.show_gemini_app or not self._bridge_ready:
             return
+        # Zero-popup policy: periodic auto-refresh NEVER cold-launches a new Chrome window.
+        # When any normal Chrome window is open (even minimized), the extension syncs via an
+        # invisible background tab. Only explicit manual Refresh may launch Chrome when closed.
+        if not manual:
+            return
         connected = self._bridge_bool("has_connected_extension", default=False)
         browser_hint = self._bridge_str("get_last_browser", "")
         browser_running = is_chromium_browser_running(browser_hint)
-        if manual:
-            self._silent_pending_req_seq = req_seq
-            self._silent_pending_push_seq = push_seq_before
-            self._silent_pending_manual = True
-            # If the browser/extension is already running, let the extension handle it invisibly
-            # inside Chrome (zero flash). Only cold-launch quickly when Chrome is closed.
-            delay_ms = 2400 if (connected or browser_running) else 250
-            self._silent_sync_timer.start(delay_ms)
-            return
-        # Periodic auto-refresh:
-        # - If Chrome is already running, NEVER spawn a new Chrome process (ProcessSingleton would
-        #   flash a window on screen); the extension handles refresh_seq/needs_sync invisibly.
-        # - If Chrome has been closed for a long time, cold-start Chrome minimized (iconic=True on
-        #   frame 0 -> zero flash) right on the user's configured refresh interval!
-        if connected or browser_running or not self._is_app_sync_due():
-            return
-        if self._silent_sync_timer.isActive() and self._silent_pending_manual:
+        if connected:
+            # Extension already has an active /events channel inside Chrome and will sync
+            # via an inactive tab (or temporary window on manual refresh).
             return
         self._silent_pending_req_seq = req_seq
         self._silent_pending_push_seq = push_seq_before
-        self._silent_pending_manual = False
-        self._silent_sync_timer.start(600)
+        self._silent_pending_manual = True
+        delay_ms = 4000 if browser_running else 250
+        self._silent_sync_timer.start(delay_ms)
 
     def _maybe_launch_silent_app_sync(self) -> None:
         if self._closing or not self.cfg.show_gemini_app or not self._bridge_ready:
+            return
+        if not self._silent_pending_manual:
             return
         if self._bridge_int("get_push_seq", 0) > self._silent_pending_push_seq:
             return
         if self._bridge_bool("has_sync_ack_for", self._silent_pending_req_seq, default=False):
             return
+        if self._bridge_bool("has_connected_extension", default=False):
+            return
         if self._silent_launch_in_flight:
             return
         browser_hint = self._bridge_str("get_last_browser", "")
-        # Never flash a ProcessSingleton window on periodic auto-refresh if Chrome opened meanwhile.
-        if not self._silent_pending_manual and is_chromium_browser_running(browser_hint):
-            return
         now_mono = time.monotonic()
-        if self._silent_pending_manual:
-            cooldown = 18.0
-        else:
-            if self._silent_launch_fail_streak == 0:
-                cooldown = float(max(45, self.cfg.refresh_interval_sec - 10))
-            elif self._silent_launch_fail_streak == 1:
-                cooldown = float(max(120, self.cfg.refresh_interval_sec))
-            elif self._silent_launch_fail_streak == 2:
-                cooldown = 300.0
-            else:
-                cooldown = 600.0
-        if self._last_silent_launch_at > 0.0 and (now_mono - self._last_silent_launch_at) < cooldown:
+        if self._last_silent_launch_at > 0.0 and (now_mono - self._last_silent_launch_at) < 18.0:
             return
         handle = launch_silent_gemini_usage_sync(browser_hint)
         if handle:
@@ -1704,7 +1752,7 @@ class QuotaMonitorController(QObject):
         self._update_refresh_spinner()
 
     def _retry_agy(self) -> None:
-        if self._closing or self._worker is not None:
+        if self._closing or self._worker is not None or not self.cfg.show_antigravity:
             return
         need_gemini = self.cfg.show_gemini_panel and not self._gemini_checked
         worker = FetchWorker(
@@ -1713,6 +1761,7 @@ class QuotaMonitorController(QObject):
             self.cfg.custom_label,
             need_gemini,
             self,
+            fetch_agy=True,
         )
         worker.query_version = self._query_version
         worker.finished_fetch.connect(self._on_fetch_done)
@@ -1780,9 +1829,10 @@ class QuotaMonitorController(QObject):
         refresh_act.triggered.connect(lambda: self.refresh_now(manual=True))
         menu.addAction(refresh_act)
 
-        open_app_act = QAction("打开 Gemini App 用量页", menu)
-        open_app_act.triggered.connect(self._handle_app_action)
-        menu.addAction(open_app_act)
+        self._open_app_action = QAction("打开 Gemini App 用量页", menu)
+        self._open_app_action.triggered.connect(self._handle_app_action)
+        self._open_app_action.setVisible(self.cfg.show_gemini_app)
+        menu.addAction(self._open_app_action)
 
         mode_menu = menu.addMenu("显示模式")
         self._mode_group = QActionGroup(mode_menu)
@@ -1886,6 +1936,13 @@ class QuotaMonitorController(QObject):
         if self.cfg.show_codex:
             self._codex_retry.stop()
             self._codex_query.start(self.cfg.codex_path)
+        need_gemini = self.cfg.show_gemini_panel and not self._gemini_checked
+        need_worker = self.cfg.show_antigravity or bool(self.cfg.custom_command) or need_gemini
+        if not need_worker:
+            if self.cfg.show_codex or (self.cfg.show_gemini_app and manual):
+                self.widget.set_refreshing(True)
+            self._update_refresh_spinner()
+            return
         if self._worker is not None:
             # Timer ticks during a slow query should not cause perpetual back-to-back work;
             # manual refresh still shows spinner feedback and schedules a fresh read once current worker finishes.
@@ -1895,13 +1952,13 @@ class QuotaMonitorController(QObject):
                 self.widget.set_refreshing(True)
             return
         self.widget.set_refreshing(True)
-        need_gemini = self.cfg.show_gemini_panel and not self._gemini_checked
         worker = FetchWorker(
             self.cfg.agy_path,
             self.cfg.custom_command,
             self.cfg.custom_label,
             need_gemini,
             self,
+            fetch_agy=self.cfg.show_antigravity,
         )
 
         worker.query_version = self._query_version
@@ -1924,7 +1981,7 @@ class QuotaMonitorController(QObject):
 
     def _on_fetch_done(
         self,
-        agy_snap: ProviderSnapshot,
+        agy_snap: Optional[ProviderSnapshot],
         custom_snap: Optional[ProviderSnapshot],
         gemini_status: Optional[GeminiCliStatus],
     ) -> None:
@@ -1935,25 +1992,27 @@ class QuotaMonitorController(QObject):
             self._gemini_checked = True
 
         self._agy_retry.stop()
-        if agy_snap.status in ("ok", "summary"):
-            self._agy_failures = 0
-            self._snapshot = agy_snap
-        elif agy_snap.status == "error":
-            self._agy_failures += 1
-            if self._agy_failures <= 2:
-                self._agy_retry.start(10000 if self._agy_failures == 1 else 25000)
-            if self._snapshot and self._snapshot.groups:
-                # Retain the last successful reading uniformly across all three agents.
-                self._snapshot = replace(self._snapshot, status="cached", message=agy_snap.message)
-            else:
+        if agy_snap is not None and self.cfg.show_antigravity:
+            if agy_snap.status in ("ok", "summary"):
+                self._agy_failures = 0
                 self._snapshot = agy_snap
-        else:
-            self._agy_failures = 0
-            self._snapshot = agy_snap
+            elif agy_snap.status == "error":
+                self._agy_failures += 1
+                if self._agy_failures <= 2:
+                    self._agy_retry.start(10000 if self._agy_failures == 1 else 25000)
+                if self._snapshot and self._snapshot.groups:
+                    # Retain the last successful reading uniformly across all three agents.
+                    self._snapshot = replace(self._snapshot, status="cached", message=agy_snap.message)
+                else:
+                    self._snapshot = agy_snap
+            else:
+                self._agy_failures = 0
+                self._snapshot = agy_snap
 
         self._custom_snapshot = custom_snap
         self._sync_ui()
-        self._check_low_quota_alerts(agy_snap)
+        if agy_snap is not None and self.cfg.show_antigravity:
+            self._check_low_quota_alerts(agy_snap)
         if not self._codex_query.active and not self._app_refreshing:
             self.widget.set_refreshing(False)
 
@@ -1963,6 +2022,8 @@ class QuotaMonitorController(QObject):
         threshold = self.cfg.notify_threshold
         now = datetime.now(timezone.utc)
         for g in snap.groups:
+            if g.source == "antigravity" and not self.cfg.show_antigravity:
+                continue
             if g.source == "codex" and not self.cfg.show_codex:
                 continue
             if not g.is_gemini and g.source not in ("gemini_app", "codex"):
@@ -2093,9 +2154,13 @@ class QuotaMonitorController(QObject):
             self._gemini_status,
             self._codex_snapshot,
         )
+        self._open_app_action.setVisible(self.cfg.show_gemini_app)
         pct = pick_primary_percent(self._snapshot, app_view, self.cfg.tray_metric, self.cfg, self._codex_snapshot)
-        gem_has_buckets = any(g.buckets for g in filter_gemini_groups(self._snapshot))
-        showing_codex = self.cfg.tray_metric.startswith("codex_")
+        gem_has_buckets = self.cfg.show_antigravity and any(g.buckets for g in filter_gemini_groups(self._snapshot))
+        showing_codex = self.cfg.show_codex and (
+            self.cfg.tray_metric.startswith("codex_")
+            or (not self.cfg.show_antigravity and not (self.cfg.show_gemini_app and app_view and app_view.groups))
+        )
         showing_app = not showing_codex and self.cfg.show_gemini_app and (
             self.cfg.tray_metric == "gapp_min" or not gem_has_buckets
         )
@@ -2103,20 +2168,25 @@ class QuotaMonitorController(QObject):
             st = "error" if self._codex_snapshot and self._codex_snapshot.status != "ok" else "ok"
         elif showing_app:
             st = "error" if app_view and app_view.status != "ok" else "ok"
-        else:
+        elif self.cfg.show_antigravity:
             st = "error" if self._snapshot and self._snapshot.status not in ("ok", "summary", "not_installed") else "ok"
+        else:
+            st = "ok"
         self.tray.setIcon(make_tray_icon(pct, st, is_app=showing_app, is_codex=showing_codex))
         self.tray.setToolTip(build_tooltip(self._snapshot, app_view, self._custom_snapshot, self.cfg,
                                            self._codex_snapshot))
 
-        status = ["AGY 等待刷新"]
-        if self._snapshot:
-            if self._snapshot.status == "cached" and self._snapshot.fetched_at:
-                status = ["AGY " + self._snapshot.fetched_at.astimezone().strftime("%H:%M:%S") + "（上次数据）"]
-            elif self._snapshot.status not in ("ok", "summary"):
-                status = ["AGY 更新异常"]
-            elif self._snapshot.fetched_at:
-                status = ["AGY " + self._snapshot.fetched_at.astimezone().strftime("%H:%M:%S")]
+        status: list[str] = []
+        if self.cfg.show_antigravity:
+            agy_st = "AGY 等待刷新"
+            if self._snapshot:
+                if self._snapshot.status == "cached" and self._snapshot.fetched_at:
+                    agy_st = "AGY " + self._snapshot.fetched_at.astimezone().strftime("%H:%M:%S") + "（上次数据）"
+                elif self._snapshot.status not in ("ok", "summary"):
+                    agy_st = "AGY 更新异常"
+                elif self._snapshot.fetched_at:
+                    agy_st = "AGY " + self._snapshot.fetched_at.astimezone().strftime("%H:%M:%S")
+            status.append(agy_st)
         if self.cfg.show_gemini_app:
             info = _app_notice(app_view, self.cfg)
             if not info and app_view and app_view.fetched_at:
@@ -2132,7 +2202,7 @@ class QuotaMonitorController(QObject):
                 if snap.status == "cached":
                     info += "（上次数据）"
             status.append("Codex " + info)
-        self._menu_status_action.setText(" · ".join(status))
+        self._menu_status_action.setText(" · ".join(status) if status else "已关闭所有额度显示")
 
     def toggle_collapse(self) -> None:
         if self.widget.is_morphing():
@@ -2176,6 +2246,7 @@ class QuotaMonitorController(QObject):
             return
         old_interval = self.cfg.refresh_interval_sec
         old_mode = self.cfg.display_mode
+        old_agy_show = self.cfg.show_antigravity
         old_agy = self.cfg.agy_path
         old_cmd = self.cfg.custom_command
         old_label = self.cfg.custom_label
@@ -2213,7 +2284,7 @@ class QuotaMonitorController(QObject):
                 self._notified_keys = {k: v for k, v in self._notified_keys.items() if k[0] != "codex"}
                 self._reset_states = {k: v for k, v in self._reset_states.items() if k[0] != "codex"}
                 self._update_refresh_spinner()
-            changed_agy = self.cfg.agy_path != old_agy
+            changed_agy = (self.cfg.show_antigravity, self.cfg.agy_path) != (old_agy_show, old_agy)
             changed_custom = (self.cfg.custom_command, self.cfg.custom_label) != (old_cmd, old_label)
             if old_threshold != self.cfg.notify_threshold or changed_agy:
                 self._notified_keys.clear()
@@ -2227,8 +2298,12 @@ class QuotaMonitorController(QObject):
             if self.cfg.show_gemini_panel != old_panel:
                 self._gemini_checked = False
                 self._gemini_status = None
-            need_refresh = changed_agy or changed_custom or (self.cfg.show_gemini_panel and not self._gemini_checked)
-            if need_refresh:
+            need_refresh = (
+                (changed_agy and self.cfg.show_antigravity)
+                or changed_custom
+                or (self.cfg.show_gemini_panel and not self._gemini_checked)
+            )
+            if need_refresh or (changed_agy and not self.cfg.show_antigravity):
                 self._query_version += 1
             self._top_action.setChecked(self.cfg.always_on_top)
             self.widget.apply_window_flags()
@@ -2240,6 +2315,9 @@ class QuotaMonitorController(QObject):
                 self._restart_timer()
             if need_refresh:
                 self.refresh_now()
-            elif changed_codex and self.cfg.show_codex:
-                self.widget.set_refreshing(True)
-                self._codex_query.start(self.cfg.codex_path)
+            else:
+                if changed_codex and self.cfg.show_codex:
+                    self.widget.set_refreshing(True)
+                    self._codex_query.start(self.cfg.codex_path)
+                if not old_gapp and self.cfg.show_gemini_app and self._bridge_ready:
+                    self._bridge.request_refresh(manual=False)

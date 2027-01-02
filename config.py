@@ -31,7 +31,8 @@ class AppConfig:
     tray_metric: str = "gemini_min"
     notify_threshold: int = 20  # 0 disables notifications
     notify_reset: bool = True  # Notify once per cycle when 5h/weekly quota resets or returns to 100%
-    show_gemini_app: bool = True
+    show_antigravity: bool = True
+    show_gemini_app: bool = False  # Experimental feature; disabled by default
     show_gapp_5h: bool = True
     show_gapp_weekly: bool = True
     show_gapp_reset: bool = True
@@ -60,13 +61,26 @@ class AppConfig:
             self.rail_gapp_metric = "min"
         if self.rail_codex_metric not in VALID_RAIL_MODES:
             self.rail_codex_metric = "min"
+        self.show_antigravity = bool(self.show_antigravity)
         self.show_codex = bool(self.show_codex)
         self.codex_path = str(self.codex_path or "").strip().strip('"')
         self.show_gemini_app = bool(self.show_gemini_app)
+
+        def _fallback_metric() -> str:
+            if self.show_antigravity:
+                return "gemini_min"
+            if self.show_codex:
+                return "codex_min"
+            if self.show_gemini_app:
+                return "gapp_min"
+            return "gemini_min"
+
+        if not self.show_antigravity and self.tray_metric.startswith("gemini_"):
+            self.tray_metric = _fallback_metric()
         if not self.show_codex and self.tray_metric.startswith("codex_"):
-            self.tray_metric = "gemini_min"
+            self.tray_metric = _fallback_metric()
         if not self.show_gemini_app and self.tray_metric == "gapp_min":
-            self.tray_metric = "gemini_min"
+            self.tray_metric = _fallback_metric()
         try:
             self.refresh_interval_sec = int(self.refresh_interval_sec)
         except (TypeError, ValueError, OverflowError):
@@ -91,7 +105,6 @@ class AppConfig:
         self.always_on_top = bool(self.always_on_top)
         self.show_wave_footer = bool(self.show_wave_footer)
         self.collapsed = bool(self.collapsed)
-        self.show_gemini_app = bool(self.show_gemini_app)
         self.show_gapp_5h = bool(self.show_gapp_5h)
         self.show_gapp_weekly = bool(self.show_gapp_weekly)
         self.show_gapp_reset = bool(self.show_gapp_reset)

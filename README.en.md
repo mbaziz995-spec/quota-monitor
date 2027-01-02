@@ -26,11 +26,16 @@ A Windows floating widget and taskbar tray monitor for **Antigravity · Gemini**
 
 ## Features
 
-- **Quota Monitoring**
-  - **Codex** uses [Codex App Server](https://learn.chatgpt.com/docs/app-server) over stdio to query `account/rateLimits/read`. It displays the remaining percentage and reset countdown for the Codex windows returned for your ChatGPT account.
-  - **Antigravity · Gemini**: Silently executes the official `agy usage --json` every 60 seconds by default and displays `Gemini Models` 5-hour and weekly quotas (integer or `0.1%` precision).
-  - **Gemini App**: Includes a loopback-only receiver on `127.0.0.1:18765` (with Windows `SO_EXCLUSIVEADDRUSE` exclusive binding, `Origin` / `application/json` validation, and atomic cache writes) paired with the optional unpacked Chrome / Edge MV3 extension [gemini-bridge-ext](gemini-bridge-ext).
-- **Frosted-Glass UI & 240Hz Motion**
+- **Multi-Provider Quota Monitoring (Independently Toggleable)**
+  - **Antigravity · Gemini** *(enabled by default; can be disabled in Settings)*: Silently executes the official `agy usage --json` every 60 seconds by default and displays `Gemini Models` 5-hour and weekly quotas (integer or `0.1%` precision). Disabling it stops background polling and alerts while preserving the Refresh button and right-click menu on the topmost visible section header.
+  - **Codex** *(auto-enabled when local CLI is detected; toggleable in Settings)*: Uses [Codex App Server](https://learn.chatgpt.com/docs/app-server) over stdio to query `account/rateLimits/read` and displays remaining percentages and reset countdowns for your ChatGPT account's Codex windows.
+  - **Gemini App *(Experimental, disabled by default)***: Includes a loopback-only receiver on `127.0.0.1:18765` (with Windows `SO_EXCLUSIVEADDRUSE` exclusive binding, `Origin` / `application/json` validation, and atomic cache writes) paired with the optional unpacked Chrome / Edge MV3 extension [gemini-bridge-ext](gemini-bridge-ext).
+
+> [!WARNING]
+> **Experimental Feature Notice (Gemini App)**: Gemini App quota monitoring is an **experimental feature** and is **disabled by default**. Because Google does not offer a public quota API for consumer `gemini.google.com` web/app usage, this feature relies on a browser extension parsing the `/usage` page DOM and depends on browser window policies and webpage markup. **Unpredictable issues cannot be guaranteed against** (such as parsing breakage, sync interruptions, or browser-specific quirks). If you only need Antigravity or Codex monitoring, keep it turned off.
+
+- **Frosted-Glass UI, Fullscreen Auto-Yield & 240Hz Motion**
+  - **Fullscreen Auto-Yield**: When "Always on Top" is enabled, the floating widget and desktop toast cards automatically yield behind fullscreen games, videos, or presentations on the same monitor and restore always-on-top once you exit fullscreen.
   - High-refresh animation engine (auto-adapting up to 240Hz) driving card morphs, show/hide/quit glides, Settings open/save/cancel transitions, sliding Tab focus rings, and toast notifications.
   - Frameless translucent glass widget with DWM border/corner removal and transparent-background quota-ring tray icons that automatically adapt to light/dark Windows taskbars.
   - **Zero-ghost stationary-canvas morph** between the expanded card and the `54px` vertical rail (quadrant-anchored with screen-bounds clamping and edge snapping).
@@ -43,8 +48,8 @@ A Windows floating widget and taskbar tray monitor for **Antigravity · Gemini**
     - **Low-quota alerts** with configurable threshold and hysteresis;
     - **Quota reset alerts** that notify strictly once per 5h or weekly cycle when restored to 100% or rolled into a new cycle.
   - Display modes: `Floating + Tray`, `Floating Only`, or `Tray Only`.
-  - Configurable tray metric and rail ring selection (`both` / `min` / `5h` / `weekly`).
-  - Individual toggles for Gemini App `5h`, `weekly`, and reset labels, low-quota/reset notifications, always-on-top, and launch on startup.
+  - Configurable tray metric and rail ring selection (`both` / `min` / `5h` / `weekly`); disabling a provider automatically falls back the tray metric to another enabled provider.
+  - Independent visibility toggles for Antigravity, Codex, and Gemini App, plus individual toggles for Gemini App `5h` / `weekly` / `reset time` labels, low-quota/reset notifications, always-on-top, and launch on startup.
 
 ---
 
@@ -100,18 +105,20 @@ Codex refreshes independently of AGY. The current CLI reports integer percentage
 
 On transient errors, the widget retains the last successful reading in memory. An amber dot marks the rail ring and the tooltip shows the last successful time. The first network or login failure triggers one retry after five seconds, followed by the normal refresh schedule. Cached readings do not trigger low-quota or reset alerts. Disabling Codex, changing its CLI path or quitting clears the reading. After switching accounts, refresh and confirm the new reading.
 
-### Optional: Enable Gemini App Sync Extension
+### Optional (Experimental): Enable Gemini App Sync Extension
 
-> Google does not currently provide a public quota API for consumer `gemini.google.com` web/app usage. The companion extension only reads visible progress bars and reset text on your open `/usage` tab and posts them locally to `127.0.0.1:18765`.
+> [!WARNING]
+> **Experimental Feature Warning**: Gemini App quota display is **disabled by default** and is an **experimental feature** with **no guarantee against unpredictable issues**. Google does not provide a public quota API for consumer `gemini.google.com` web/app usage; the companion extension only reads visible progress bars and reset text on your open `/usage` tab and posts them locally to `127.0.0.1:18765`, so webpage DOM updates, login state, or browser policy changes may cause unexpected behavior.
 
 1. Open `chrome://extensions` or `edge://extensions`
 2. Enable **Developer mode** (top-right toggle)
 3. Click **Load unpacked** and select the `gemini-bridge-ext` folder
-4. Click **打开用量页 ↗** next to `Gemini App` in the widget (opens `https://gemini.google.com/usage` in the detected Chrome/Edge browser and auto-closes the usage tab after syncing)
-5. The extension (`v1.1.1`) uses a `MutationObserver` + `/events` long-poll to track manual and periodic refreshes:
-   - While the browser is running, it collects quota silently via an inactive `/usage` tab and closes only that tab (never interrupting active browsing or closing Gemini home/App);
-   - When the browser has been closed for a long time, the widget launches a minimized browser window silently to sync and closes only the `/usage` window afterward;
-   - Turning off "Show Gemini App quota" in Settings immediately disables background syncing.
+4. Right-click the Refresh icon on the widget to open **Settings**, enable **Show Gemini App quota (Experimental)**, and save
+5. Click **打开用量页 ↗** next to `Gemini App` in the widget (opens `https://gemini.google.com/usage` in the detected Chrome/Edge browser and auto-closes the usage tab after syncing)
+6. The extension (`v1.1.3`) uses a `MutationObserver` + `/events` long-poll to track manual and periodic refreshes:
+   - Whenever any normal Chrome/Edge window is open (even minimized to the taskbar), both periodic and manual refreshes collect quota silently via an inactive `/usage` tab and close only that tab — **zero popups and zero disruption** (never closing Gemini home or the Gemini PWA App);
+   - When no normal browser window is open (including when only the standalone Gemini PWA window is open), periodic auto-refresh never opens a new window; it resumes silently once you open Chrome again, while manual Refresh can still temporarily open and auto-close `/usage`;
+   - Turning off "Show Gemini App quota (Experimental)" in Settings immediately disables background syncing.
 
 All three providers share one caching policy: on transient failures or when Gemini App has not received a push for `max(3 min, 3× refresh interval)`, the widget and tray retain the last successful reading (marked with an amber dot on the rail and a cached timestamp in tooltips, without firing duplicate alerts). Antigravity (built-in retry + 10s / 25s retries) and Codex (5s retry) automatically recover from transient failures, and Gemini App applies exponential backoff on repeated failures. After updating the extension code, reload the unpacked extension in `chrome://extensions`.
 
@@ -122,7 +129,7 @@ All three providers share one caching policy: on transient failures or when Gemi
 | Action | Behavior |
 | :--- | :--- |
 | Drag empty space | Move widget; clamped inside screen bounds with edge snapping and remembered position |
-| Click Refresh icon (right of `Antigravity · Gemini`) | Refresh enabled AGY, Codex, and Gemini App providers simultaneously (with Chrome running, the extension opens an inactive `/usage` tab and closes it; with Chrome closed, the widget launches minimized Chrome silently and closes `/usage`). Hover for each provider's last success time and status |
+| Click Refresh icon (top-right of panel) | Refresh enabled AGY, Codex, and Gemini App providers simultaneously (uses an invisible background `/usage` tab whenever any normal Chrome window is open, even minimized; on manual Refresh with no normal Chrome window open, temporarily opens and auto-closes `/usage`). Hover for each provider's last success time and status |
 | **Right-click** Refresh icon | Open frosted-glass menu: collapse to rail / open Settings / hide to tray / quit |
 | **Right-click** rail (or double-click expanded header) | Smoothly expand/collapse between card and `54px` rail |
 | Click `刷新用量页 ↗` on `Gemini App` row | Runs silent background sync (auto-closing `/usage`) when already signed in, or opens `/usage` in Chrome/Edge and closes it after syncing |
@@ -137,8 +144,11 @@ All three providers share one caching policy: on transient failures or when Gemi
 Use Tab to navigate (with a sliding focus ring), arrow keys for segmented controls, Space to toggle switches or expand advanced settings, and Enter on a closed dropdown to open it. Enter in a text field saves changes; Escape cancels. On small screens the form scrolls while Save stays visible.
 
 - **Window & Refresh**: Display mode, refresh interval (`30s` / `1m` / `2m` / `5m` / `10m`, synced with the Gemini App extension; custom values edited in `data/config.json` are preserved), live glass opacity (shared across widget, Settings, menus, and dropdowns), wave footer toggle, tray metric (AGY / Gemini App / Codex), low-quota alert threshold, and **quota reset notification** toggle.
-- **Quotas & Rail**: Rail ring selection for AGY, App, and Codex (`both` / `min` / `5h` / `weekly`), `0.1%` decimal precision for AGY, master toggle for Gemini App with individual toggle chips for `5h` / `weekly` / `reset time`, and Codex visibility toggle.
-- **System & Advanced**: Always on top, launch on startup, optional Gemini CLI / AI Studio rows, and an expandable drawer for custom `agy` path, `Codex` path, and compatible JSON quota commands. Settings opens as a centered standalone frosted-glass window (staying on top when always-on-top is enabled).
+- **Quotas & Rail**:
+  - **Antigravity**: Toggle Antigravity quota display on/off (disabling stops polling and removes it from card, rail, and tray), AGY rail ring mode (`both` / `min` / `5h` / `weekly`), and `0.1%` decimal precision;
+  - **Codex**: Toggle Codex quota display and choose Codex rail ring mode;
+  - **Gemini App *(Experimental, off by default)***: Master toggle for Gemini App, App rail ring mode, and individual toggle chips for `5h` / `weekly` / `reset time`.
+- **System & Advanced**: Always on top (automatically yields behind fullscreen games/videos and restores afterward), launch on startup, optional Gemini CLI / AI Studio rows, and an expandable drawer for custom `agy` path, `Codex` path, and compatible JSON quota commands. Settings opens as a centered standalone frosted-glass window (staying on top when always-on-top is enabled).
 
 ---
 
@@ -161,7 +171,7 @@ quota-monitor/
 ├── test_extension.py      # Extension DOM parser and auto-sync tests
 ├── requirements.txt       # Python dependency list
 ├── docs/screenshots/      # Showcase screenshots (sample data only)
-└── gemini-bridge-ext/     # Optional Chrome / Edge MV3 local sync extension (v1.1.1)
+└── gemini-bridge-ext/     # Optional Chrome / Edge MV3 local sync extension (v1.1.3)
 ```
 
 User-specific files (`data/config.json` and `data/gemini_app_usage.json`) are excluded via `.gitignore`.

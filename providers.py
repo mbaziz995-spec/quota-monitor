@@ -831,7 +831,7 @@ def is_chromium_browser_running(preferred: str = "") -> bool:
     return False
 
 
-def _list_chromium_window_hwnds() -> set[int]:
+def _list_chromium_window_hwnds(include_hidden: bool = False) -> set[int]:
     if os.name != "nt":
         return set()
     try:
@@ -844,7 +844,7 @@ def _list_chromium_window_hwnds() -> set[int]:
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _enum_cb(hwnd, _lparam):
-            if user32.IsWindowVisible(hwnd):
+            if include_hidden or user32.IsWindowVisible(hwnd):
                 n = user32.GetClassNameW(hwnd, cls_buf, 64)
                 if n > 0 and cls_buf.value == "Chrome_WidgetWin_1":
                     hwnds.add(int(hwnd))
@@ -888,48 +888,128 @@ def _is_usage_window_title(title: str) -> bool:
 
 
 class SilentSyncHandle:
-    """Tracks ONLY the brand-new Chrome window created by silent sync so it stays minimized
-    and auto-closes cleanly (never touching any pre-existing Gemini home or Gemini App window)."""
+    """Tracks ONLY the brand-new Chrome window created by silent sync so DWM transition
+    animations are suppressed at creation, the window minimizes immediately without stealing
+    focus, and ONLY that /usage window is closed afterward."""
 
-    def __init__(self, existing_hwnds: set[int]) -> None:
+    def __init__(self, existing_hwnds: set[int], prev_foreground: int = 0) -> None:
         self._existing = set(existing_hwnds)
+        self._prev_fg = int(prev_foreground or 0)
         self._tracked: set[int] = set()
+        self._dwm_disabled: set[int] = set()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def start_minimize_watch(self, duration_sec: float = 4.0) -> None:
+    def _set_dwm_transitions_disabled(self, dwmapi, hwnd: int, disabled: bool) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            val = ctypes.c_int(1 if disabled else 0)
+            # DWMWA_TRANSITIONS_FORCEDISABLED (3): 0.0ms non-blocking cross-process call that
+            # suppresses Windows 11's 200ms DWM maximize/minimize fly-in animation.
+            dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 3, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
+
+    def start_minimize_watch(self, duration_sec: float = 5.0) -> None:
         if os.name != "nt":
             return
 
         def _watch() -> None:
             try:
                 import ctypes
+                from ctypes import wintypes
+
                 user32 = ctypes.windll.user32
+                dwmapi = ctypes.windll.dwmapi
+                winmm = ctypes.windll.winmm
             except Exception:
+                self._ready_event.set()
                 return
-            deadline = time.monotonic() + max(0.5, duration_sec)
+
+            SWP_FLAGS = 0x4000 | 0x0002 | 0x0001 | 0x0010  # ASYNCWINDOWPOS | NOMOVE | NOSIZE | NOACTIVATE
+            HWND_BOTTOM = wintypes.HWND(1)
+
+            hi_res = False
+            try:
+                winmm.timeBeginPeriod(1)
+                hi_res = True
+            except Exception:
+                pass
+
+            self._ready_event.set()
+            iconic_since: dict[int, float] = {}
+            restored: set[int] = set()
+            deadline = time.monotonic() + max(0.8, duration_sec)
             first_seen_at = 0.0
-            while not self._stop_event.is_set() and time.monotonic() < deadline:
-                new_hwnds = _list_chromium_window_hwnds() - self._existing
-                if new_hwnds:
-                    if first_seen_at == 0.0:
-                        first_seen_at = time.monotonic()
-                    with self._lock:
-                        self._tracked.update(new_hwnds)
-                    for hwnd in new_hwnds:
-                        try:
-                            # SW_SHOWMINNOACTIVE (7): minimize without activating or stealing focus.
+            try:
+                while not self._stop_event.is_set() and time.monotonic() < deadline:
+                    now = time.monotonic()
+                    new_hwnds = _list_chromium_window_hwnds(include_hidden=True) - self._existing
+                    if new_hwnds:
+                        if first_seen_at == 0.0:
+                            first_seen_at = now
+                        with self._lock:
+                            self._tracked.update(new_hwnds)
+                        for hwnd in new_hwnds:
+                            if hwnd not in self._dwm_disabled and hwnd not in restored:
+                                self._set_dwm_transitions_disabled(dwmapi, hwnd, True)
+                                with self._lock:
+                                    self._dwm_disabled.add(hwnd)
+                                try:
+                                    # All non-blocking (0.0ms) so Chrome's UI thread minimizes at the front of its queue.
+                                    user32.ShowWindowAsync(hwnd, 7)  # SW_SHOWMINNOACTIVE
+                                    user32.SetWindowPos(wintypes.HWND(hwnd), HWND_BOTTOM, 0, 0, 0, 0, SWP_FLAGS)
+                                except Exception:
+                                    pass
+                            try:
+                                vis = bool(user32.IsWindowVisible(hwnd))
+                                iconic = bool(user32.IsIconic(hwnd))
+                                if vis and not iconic:
+                                    user32.ShowWindowAsync(hwnd, 7)
+                                    user32.SetWindowPos(wintypes.HWND(hwnd), HWND_BOTTOM, 0, 0, 0, 0, SWP_FLAGS)
+                                    iconic_since.pop(hwnd, None)
+                                elif vis and iconic:
+                                    since = iconic_since.setdefault(hwnd, now)
+                                    if hwnd not in restored and (now - since) >= 0.35:
+                                        with self._lock:
+                                            if hwnd in self._dwm_disabled:
+                                                self._dwm_disabled.discard(hwnd)
+                                        self._set_dwm_transitions_disabled(dwmapi, hwnd, False)
+                                        restored.add(hwnd)
+                                if self._prev_fg and int(user32.GetForegroundWindow()) == hwnd:
+                                    if user32.IsWindow(self._prev_fg):
+                                        user32.SetForegroundWindow(self._prev_fg)
+                            except Exception:
+                                pass
+                        if (now - first_seen_at) >= 1.2 and all(
+                            (h in restored) or (not user32.IsWindow(h)) for h in new_hwnds
+                        ):
+                            break
+                    time.sleep(0.001)
+            finally:
+                with self._lock:
+                    leftover = list(self._dwm_disabled)
+                    self._dwm_disabled.clear()
+                for hwnd in leftover:
+                    try:
+                        if user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
                             user32.ShowWindowAsync(hwnd, 7)
-                        except Exception:
-                            pass
-                    # Keep enforcing minimized state briefly in case Chrome re-shows during layout.
-                    if time.monotonic() - first_seen_at >= 0.9:
-                        break
-                self._stop_event.wait(0.01)
+                    except Exception:
+                        pass
+                    self._set_dwm_transitions_disabled(dwmapi, hwnd, False)
+                if hi_res:
+                    try:
+                        winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
 
         self._thread = threading.Thread(target=_watch, daemon=True)
         self._thread.start()
+        self._ready_event.wait(0.25)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -992,7 +1072,14 @@ def launch_silent_gemini_usage_sync(preferred_browser: str = "") -> Optional[Sil
     _kind, exe = detect_chromium_browser(preferred_browser)
     if not exe:
         return None
-    existing_hwnds = _list_chromium_window_hwnds()
+    existing_hwnds = _list_chromium_window_hwnds(include_hidden=True)
+    prev_fg = 0
+    if os.name == "nt":
+        try:
+            import ctypes
+            prev_fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            prev_fg = 0
     args = [
         exe,
         "--new-window",
@@ -1012,12 +1099,13 @@ def launch_silent_gemini_usage_sync(preferred_browser: str = "") -> Optional[Sil
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: minimized, never steals focus
         kwargs["startupinfo"] = si
+    handle = SilentSyncHandle(existing_hwnds, prev_foreground=prev_fg)
+    handle.start_minimize_watch()
     try:
         subprocess.Popen(args, **kwargs)
     except OSError:
+        handle.stop()
         return None
-    handle = SilentSyncHandle(existing_hwnds)
-    handle.start_minimize_watch()
     return handle
 
 

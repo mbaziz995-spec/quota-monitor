@@ -85,7 +85,7 @@ def _row_label(text: str) -> QLabel:
 def _switch_row(title: str, subtitle: str, checked: bool) -> tuple[QWidget, ToggleSwitch]:
     w = QWidget()
     lay = QHBoxLayout(w)
-    lay.setContentsMargins(14, 4, 14, 4)
+    lay.setContentsMargins(14, 3, 14, 3)
     lay.setSpacing(10)
 
     txt = QVBoxLayout()
@@ -193,6 +193,7 @@ class SettingsDialog(QDialog):
         self._centered_once = False
         self._entered_once = False
         self._dismissing = False
+        self._syncing_provider_toggles = False
 
         self.setWindowTitle("Quota Monitor · 设置")
         flags = (
@@ -380,7 +381,7 @@ class SettingsDialog(QDialog):
         self._sync_notify_mode_state(cfg.display_mode)
         root.addWidget(card1)
 
-        # Card 2: 额度与竖条显示 (cleanly groups AGY precision, Gemini App chips, and collapsed rail rings)
+        # Card 2: 额度与竖条显示 (grouped cleanly by provider: Antigravity, Codex, Gemini App)
         root.addSpacing(2)
         root.addWidget(CrispTextLabel("额度与竖条显示", pixel_size=12, color="#7D8796", height=16, left_pad=8))
         card2 = _card_frame()
@@ -389,6 +390,11 @@ class SettingsDialog(QDialog):
         c2.setContentsMargins(0, 1, 0, 1)
         c2.setSpacing(0)
 
+        r_agy, self.agy_sw = _switch_row("显示 Antigravity 额度", "", cfg.show_antigravity)
+        self.agy_sw.setToolTip("通过本机 Antigravity CLI (agy) 查询 Gemini 模型剩余额度")
+        c2.addWidget(r_agy)
+        c2.addWidget(_sep_line())
+
         self.rail_agy_seg = SegmentedControl(
             [("both", "两项"), ("min", "较少"), ("5h", "5h"), ("weekly", "周")],
             cfg.rail_agy_metric,
@@ -396,19 +402,32 @@ class SettingsDialog(QDialog):
         c2.addWidget(_control_row("AGY 竖条环", self.rail_agy_seg))
         c2.addWidget(_sep_line())
 
+        r_prec, self.prec_sw = _switch_row("AGY 精确到 0.1%", "", cfg.agy_decimal_precision)
+        c2.addWidget(r_prec)
+        c2.addWidget(_sep_line())
+
+        r_codex, self.codex_sw = _switch_row("显示 Codex 额度", "", cfg.show_codex)
+        self.codex_sw.setToolTip("通过本机 Codex CLI 查询当前 ChatGPT 账号的剩余额度")
+        c2.addWidget(r_codex)
+        c2.addWidget(_sep_line())
+
+        self.rail_codex_seg = SegmentedControl(
+            [("both", "两项"), ("min", "较少"), ("5h", "5h"), ("weekly", "周")],
+            cfg.rail_codex_metric,
+        )
+        c2.addWidget(_control_row("Codex 竖条环", self.rail_codex_seg))
+        c2.addWidget(_sep_line())
+
+        r_main, self.gapp_sw = _switch_row("显示 Gemini App 额度（实验性）", "", cfg.show_gemini_app)
+        self.gapp_sw.setToolTip("实验性功能：通过浏览器扩展读取可见用量页，不保证不出现不可预知的问题")
+        c2.addWidget(r_main)
+        c2.addWidget(_sep_line())
+
         self.rail_gapp_seg = SegmentedControl(
             [("both", "两项"), ("min", "较少"), ("5h", "5h"), ("weekly", "周")],
             cfg.rail_gapp_metric,
         )
         c2.addWidget(_control_row("App 竖条环", self.rail_gapp_seg))
-        c2.addWidget(_sep_line())
-
-        r_prec, self.prec_sw = _switch_row("AGY 精确到 0.1%", "", cfg.agy_decimal_precision)
-        c2.addWidget(r_prec)
-        c2.addWidget(_sep_line())
-
-        r_main, self.gapp_sw = _switch_row("显示 Gemini App 额度", "", cfg.show_gemini_app)
-        c2.addWidget(r_main)
         c2.addWidget(_sep_line())
 
         chips_wrap = QWidget()
@@ -424,23 +443,15 @@ class SettingsDialog(QDialog):
         self._gapp_chips_row = _control_row("App 显示项", chips_wrap)
         c2.addWidget(self._gapp_chips_row)
 
+        self.agy_sw.toggled.connect(self._sync_agy_state)
+        self.codex_sw.toggled.connect(self._sync_codex_state)
         self.gapp_sw.toggled.connect(self._sync_gapp_sub_state)
         self.gapp_5h_sw.toggled.connect(self._on_gapp_chip_toggled)
         self.gapp_wk_sw.toggled.connect(self._on_gapp_chip_toggled)
-        self._sync_gapp_sub_state(cfg.show_gemini_app)
-        c2.addWidget(_sep_line())
-        r_codex, self.codex_sw = _switch_row("显示 Codex 额度", "", cfg.show_codex)
-        self.codex_sw.setToolTip("通过本机 Codex CLI 查询当前 ChatGPT 账号的剩余额度")
-        c2.addWidget(r_codex)
-        c2.addWidget(_sep_line())
-        self.rail_codex_seg = SegmentedControl(
-            [("both", "两项"), ("min", "较少"), ("5h", "5h"), ("weekly", "周")],
-            cfg.rail_codex_metric,
-        )
-        c2.addWidget(_control_row("Codex 竖条环", self.rail_codex_seg))
-        self.codex_sw.toggled.connect(self._sync_codex_state)
         self.metric_combo.currentIndexChanged.connect(self._on_tray_metric_changed)
+        self._sync_agy_state(cfg.show_antigravity)
         self._sync_codex_state(cfg.show_codex)
+        self._sync_gapp_sub_state(cfg.show_gemini_app)
         root.addWidget(card2)
 
         # Card 3: 系统与高级 (clean single card including integrated collapsible advanced drawer)
@@ -558,7 +569,7 @@ class SettingsDialog(QDialog):
             for combo in card.findChildren(GlassComboBox):
                 combo.popupOpened.connect(card.clear_hover)
         self._tooltip = ObsidianTooltip(self)
-        for control in (close_btn, self.codex_sw, self._notify_row, self.notify_reset_sw, self.interval_seg):
+        for control in (close_btn, self.agy_sw, self.codex_sw, self.gapp_sw, self._notify_row, self.notify_reset_sw, self.interval_seg):
             self._tooltip.bind(control)
         self._scroll.verticalScrollBar().valueChanged.connect(self._tooltip.hide)
 
@@ -573,15 +584,16 @@ class SettingsDialog(QDialog):
             (self.metric_combo, 9.0),
             (self.notify_combo, 9.0),
             (self.notify_reset_sw, 9.5),
+            (self.agy_sw, 9.5),
             (self.rail_agy_seg, 10.0),
-            (self.rail_gapp_seg, 10.0),
             (self.prec_sw, 9.5),
+            (self.codex_sw, 9.5),
+            (self.rail_codex_seg, 10.0),
             (self.gapp_sw, 9.5),
+            (self.rail_gapp_seg, 10.0),
             (self.gapp_5h_sw, 9.0),
             (self.gapp_wk_sw, 9.0),
             (self.gapp_rt_sw, 9.0),
-            (self.codex_sw, 9.5),
-            (self.rail_codex_seg, 10.0),
             (self.top_sw, 9.5),
             (self.auto_sw, 9.5),
             (self.cli_sw, 9.5),
@@ -837,18 +849,48 @@ class SettingsDialog(QDialog):
         self._notify_row.setToolTip("")
         self.notify_combo.update()
 
+    def _pick_enabled_tray_metric(self) -> str:
+        if self.agy_sw.isChecked():
+            return "gemini_min"
+        if self.codex_sw.isChecked():
+            return "codex_min"
+        if self.gapp_sw.isChecked():
+            return "gapp_min"
+        return "gemini_min"
+
+    def _set_fallback_tray_metric(self) -> None:
+        self._syncing_provider_toggles = True
+        try:
+            idx = self.metric_combo.findData(self._pick_enabled_tray_metric())
+            if idx >= 0:
+                self.metric_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_provider_toggles = False
+
+    def _sync_agy_state(self, enabled: bool) -> None:
+        for w in (self.rail_agy_seg, self.prec_sw):
+            w.setEnabled(enabled)
+            w.update()
+        if not enabled and str(self.metric_combo.currentData()).startswith("gemini_"):
+            self._set_fallback_tray_metric()
+
     def _on_gapp_chip_toggled(self, _checked: bool) -> None:
         if self.gapp_sw.isChecked() and not self.gapp_5h_sw.isChecked() and not self.gapp_wk_sw.isChecked():
             self.gapp_sw.setChecked(False)
 
     def _sync_codex_state(self, enabled: bool) -> None:
         self.rail_codex_seg.setEnabled(enabled)
+        self.rail_codex_seg.update()
         if not enabled and str(self.metric_combo.currentData()).startswith("codex_"):
-            self.metric_combo.setCurrentIndex(self.metric_combo.findData("gemini_min"))
+            self._set_fallback_tray_metric()
 
     def _on_tray_metric_changed(self, _index: int) -> None:
+        if self._syncing_provider_toggles:
+            return
         metric = str(self.metric_combo.currentData())
-        if metric.startswith("codex_"):
+        if metric.startswith("gemini_"):
+            self.agy_sw.setChecked(True)
+        elif metric.startswith("codex_"):
             self.codex_sw.setChecked(True)
         elif metric == "gapp_min":
             self.gapp_sw.setChecked(True)
@@ -858,7 +900,7 @@ class SettingsDialog(QDialog):
             self.gapp_5h_sw.setChecked(True)
             self.gapp_wk_sw.setChecked(True)
         if not enabled and str(self.metric_combo.currentData()) == "gapp_min":
-            self.metric_combo.setCurrentIndex(self.metric_combo.findData("gemini_min"))
+            self._set_fallback_tray_metric()
         for w in (self.gapp_5h_sw, self.gapp_wk_sw, self.gapp_rt_sw, self._gapp_chips_row):
             w.setEnabled(enabled)
             w.update()
@@ -919,6 +961,7 @@ class SettingsDialog(QDialog):
         )
         if path:
             self.agy_edit.setText(path)
+            self.agy_sw.setChecked(True)
 
     def _browse_codex(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -937,6 +980,7 @@ class SettingsDialog(QDialog):
         self._cfg.rail_agy_metric = str(self.rail_agy_seg.currentData())
         self._cfg.rail_gapp_metric = str(self.rail_gapp_seg.currentData())
         self._cfg.rail_codex_metric = str(self.rail_codex_seg.currentData())
+        self._cfg.show_antigravity = self.agy_sw.isChecked()
         self._cfg.show_codex = self.codex_sw.isChecked()
         self._cfg.codex_path = self.codex_edit.text().strip()
         self._cfg.opacity = self.opacity_slider.value() / 100.0
